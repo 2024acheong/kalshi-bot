@@ -25,6 +25,38 @@ jobs:
       - name: Run tests
         run: python -m pytest
 
+  migrations:
+    name: Database migrations
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply migrations to an empty database, then again
+        run: |
+          for pass in 1 2; do
+            for f in infra/migrations/*.sql; do
+              psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+            done
+          done
+      - name: Run the cleanup functions
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c 'SELECT prune_trading_history()' \
+            -c 'SELECT archive_weather_forecasts()'
+
   web:
     name: Web build
     runs-on: ubuntu-latest

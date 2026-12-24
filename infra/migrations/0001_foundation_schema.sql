@@ -184,8 +184,23 @@ CREATE TABLE IF NOT EXISTS system_events (
 ALTER TABLE system_events
     ADD COLUMN IF NOT EXISTS payload_json JSONB;
 
+-- Older databases stored events in a "payload" column. A new database never had it.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'system_events'
+          AND column_name = 'payload'
+    ) THEN
+        EXECUTE 'UPDATE system_events SET payload_json = payload WHERE payload_json IS NULL';
+    END IF;
+END
+$$;
+
 UPDATE system_events
-SET payload_json = COALESCE(payload_json, payload, '{}'::jsonb)
+SET payload_json = '{}'::jsonb
 WHERE payload_json IS NULL;
 
 ALTER TABLE system_events
