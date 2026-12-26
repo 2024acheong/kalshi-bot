@@ -10,32 +10,12 @@ from typing import Any
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from core.weather_markets import WEATHER_SERIES_TICKERS
 from services.models.shared.kalshi_markets import fetch_kalshi_markets
 from services.models.shared.model_registry import get_supabase_client
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_STATUSES = ["closed", "settled"]
-
-
-# Kalshi's naming is not regular, so these are listed instead of built from city codes.
-WEATHER_SERIES_TICKERS = [
-    "KXHIGHNY",
-    "KXHIGHCHI",
-    "KXHIGHMIA",
-    "KXHIGHAUS",
-    "KXHIGHPHIL",
-    "KXHIGHTDAL",
-    "KXHIGHTHOU",
-    "KXHIGHLAX",
-    "KXLOWTNYC",
-    "KXLOWTCHI",
-    "KXLOWTMIA",
-    "KXLOWTAUS",
-    "KXLOWTPHIL",
-    "KXLOWTDAL",
-    "KXLOWTHOU",
-    "KXLOWTLAX",
-]
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -100,7 +80,7 @@ def fetch_weather_markets(
     Kalshi's archive of older markets is left out: training also needs our own
     forecasts from before each market's date, and those do not go back that far.
     """
-    series_tickers = series_tickers or WEATHER_SERIES_TICKERS
+    series_tickers = series_tickers or list(WEATHER_SERIES_TICKERS)
     statuses = statuses or DEFAULT_STATUSES
 
     markets_by_ticker: dict[str, dict[str, Any]] = {}

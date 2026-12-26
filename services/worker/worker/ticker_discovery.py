@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from core.weather_markets import WEATHER_SERIES_TICKERS
 from worker.kalshi.client import KalshiRestClient
 
 MACRO_SERIES_TICKERS = (
@@ -23,37 +24,7 @@ MICROSTRUCTURE_SERIES_TICKERS = (
     "KXNASDAQ100",
     "KXHIGHNY",
     "KXHIGHCHI",
-    "KXHIGHLA",
-)
-
-WEATHER_CITY_SERIES = (
-    "KXHIGHNY",
-    "KXHIGHNYC",
-    "KXHIGHCHI",
-    "KXHIGHMIA",
-    "KXHIGHAUS",
-    "KXHIGHPHIL",
-    "KXHIGHDAL",
-    "KXHIGHHOU",
-    "KXHIGHLA",
-    "KXLOWNY",
-    "KXLOWNYC",
-    "KXLOWCHI",
-    "KXLOWMIA",
-    "KXLOWAUS",
-    "KXLOWPHIL",
-    "KXLOWDAL",
-    "KXLOWHOU",
-    "KXLOWLA",
-    "KXLOWTNY",
-    "KXLOWTNYC",
-    "KXLOWTCHI",
-    "KXLOWTMIA",
-    "KXLOWTAUS",
-    "KXLOWTPHIL",
-    "KXLOWTDAL",
-    "KXLOWTHOU",
-    "KXLOWTLA",
+    "KXHIGHLAX",
 )
 
 
@@ -99,7 +70,7 @@ def _series_tickers_for_strategy(config: TickerDiscoveryConfig) -> tuple[str, ..
     if "macro" in strategy:
         return MACRO_SERIES_TICKERS
     if "weather" in strategy:
-        return WEATHER_CITY_SERIES
+        return WEATHER_SERIES_TICKERS
     if strategy in {"spread_capture", "mean_reversion", "event_drift"}:
         return MICROSTRUCTURE_SERIES_TICKERS
     return ()

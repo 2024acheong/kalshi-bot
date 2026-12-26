@@ -7,9 +7,9 @@ import httpx
 import pytest
 
 from core.schemas.market import FeatureVector, MarketState, MarketStatus
+from core.weather_markets import WEATHER_SERIES_TICKERS
 from services.models.shared.artifact_store import save_artifact
 from services.models.weather.backfill_markets import (
-    WEATHER_SERIES_TICKERS,
     backfill_weather_markets,
     catalog_row_from_kalshi_market,
 )
