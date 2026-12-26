@@ -188,11 +188,13 @@ def find_metric_value_for_target(
 
     Monthly/quarterly macro tickers usually encode the target period rather
     than the exact FRED observation date, so match by year/month. Daily Fed
-    target-rate markets fall back to the latest observation on or before the
-    target date.
+    target-rate markets use the latest observation on or before the target date,
+    once FRED has data that reaches it.
     """
     observations = sorted(metric_observations, key=lambda item: item[0])
     if metric_id == "fed_upper_bound":
+        if not observations or observations[-1][0] < target_date:
+            return None
         candidates = [
             (obs_date, value)
             for obs_date, value in observations

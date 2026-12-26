@@ -3,20 +3,20 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from services.models.shared.kalshi_markets import (
+    fetch_historical_kalshi_markets,
+    fetch_kalshi_markets,
+)
 from services.models.shared.model_registry import get_supabase_client
 
 LOGGER = logging.getLogger(__name__)
-KALSHI_MARKETS_URL = "https://api.elections.kalshi.com/trade-api/v2/markets"
 MACRO_SERIES_TICKERS = ["KXCPI", "KXCPIYOY", "KXGDP", "KXPAYROLLS", "KXU3", "KXFED"]
 DEFAULT_STATUSES = ["open", "closed", "settled"]
 
@@ -63,43 +63,6 @@ def catalog_row_from_kalshi_market(market: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fetch_kalshi_markets(
-    series_ticker: str,
-    status: str,
-    *,
-    limit: int = 200,
-    max_retries: int = 3,
-) -> list[dict[str, Any]]:
-    markets: list[dict[str, Any]] = []
-    cursor: str | None = None
-    with httpx.Client(timeout=30.0) as client:
-        while True:
-            params = {"series_ticker": series_ticker, "status": status, "limit": limit}
-            if cursor:
-                params["cursor"] = cursor
-            for attempt in range(max_retries + 1):
-                response = client.get(KALSHI_MARKETS_URL, params=params)
-                if response.status_code != 429 or attempt >= max_retries:
-                    break
-                retry_after = response.headers.get("retry-after")
-                sleep_seconds = float(retry_after) if retry_after else 2.0 * (attempt + 1)
-                LOGGER.info(
-                    "Rate limited by Kalshi for %s status=%s; sleeping %.1fs",
-                    series_ticker,
-                    status,
-                    sleep_seconds,
-                )
-                time.sleep(sleep_seconds)
-            response.raise_for_status()
-            payload = response.json()
-            page_markets = payload.get("markets") or []
-            markets.extend(page_markets)
-            cursor = payload.get("cursor") or None
-            if not cursor:
-                break
-    return markets
-
-
 def upsert_market_catalog_rows(rows: list[dict[str, Any]]) -> int:
     if not rows:
         return 0
@@ -113,39 +76,53 @@ def upsert_market_catalog_rows(rows: list[dict[str, Any]]) -> int:
     return upserted
 
 
+def fetch_macro_markets(
+    series_tickers: list[str] | None = None,
+    statuses: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Fetch macro markets from Kalshi, including archived ones when "settled" is requested.
+    """
+    series_tickers = series_tickers or MACRO_SERIES_TICKERS
+    statuses = statuses or DEFAULT_STATUSES
+
+    markets_by_ticker: dict[str, dict[str, Any]] = {}
+    for series_ticker in series_tickers:
+        # Archived markets go first so that a live copy of the same ticker wins.
+        sources = ["historical"] if "settled" in statuses else []
+        for source in [*sources, *statuses]:
+            try:
+                if source == "historical":
+                    markets = fetch_historical_kalshi_markets(series_ticker)
+                else:
+                    markets = fetch_kalshi_markets(series_ticker, source)
+            except Exception as exc:
+                LOGGER.warning(
+                    "Skipping %s %s markets after Kalshi API error: %s",
+                    series_ticker,
+                    source,
+                    exc,
+                )
+                continue
+            LOGGER.info("Fetched %s %s Kalshi markets for %s", len(markets), source, series_ticker)
+            for market in markets:
+                markets_by_ticker[str(market["ticker"])] = market
+    return list(markets_by_ticker.values())
+
+
+def store_macro_markets(markets: list[dict[str, Any]]) -> int:
+    stored = upsert_market_catalog_rows(
+        [catalog_row_from_kalshi_market(market) for market in markets]
+    )
+    LOGGER.info("Upserted %s macro market_catalog rows", stored)
+    return stored
+
+
 def backfill_macro_markets(
     series_tickers: list[str] | None = None,
     statuses: list[str] | None = None,
 ) -> int:
-    series_tickers = series_tickers or MACRO_SERIES_TICKERS
-    statuses = statuses or DEFAULT_STATUSES
-
-    rows_by_ticker: dict[str, dict[str, Any]] = {}
-    for series_ticker in series_tickers:
-        for status in statuses:
-            try:
-                markets = fetch_kalshi_markets(series_ticker, status)
-            except Exception as exc:
-                LOGGER.warning(
-                    "Skipping %s status=%s after Kalshi API error: %s",
-                    series_ticker,
-                    status,
-                    exc,
-                )
-                continue
-            LOGGER.info(
-                "Fetched %s Kalshi markets for %s status=%s",
-                len(markets),
-                series_ticker,
-                status,
-            )
-            for market in markets:
-                row = catalog_row_from_kalshi_market(market)
-                rows_by_ticker[row["ticker"]] = row
-
-    stored = upsert_market_catalog_rows(list(rows_by_ticker.values()))
-    LOGGER.info("Upserted %s macro market_catalog rows", stored)
-    return stored
+    return store_macro_markets(fetch_macro_markets(series_tickers, statuses))
 
 
 def main() -> None:

@@ -7,17 +7,22 @@ import httpx
 import pytest
 
 from core.schemas.market import FeatureVector, MarketState, MarketStatus
+from core.weather_markets import WEATHER_SERIES_TICKERS
 from services.models.shared.artifact_store import save_artifact
 from services.models.weather.backfill_markets import (
     backfill_weather_markets,
     catalog_row_from_kalshi_market,
-    default_weather_series_tickers,
 )
-from services.models.weather.estimator import WeatherEnsembleEstimator, compute_ensemble_features
+from services.models.weather.estimator import (
+    CITY_COORDINATES,
+    WeatherEnsembleEstimator,
+    compute_ensemble_features,
+    fahrenheit_to_celsius,
+)
 from services.models.weather.market_outcomes import (
     build_weather_market_outcome_row,
     collect_weather_market_outcomes,
-    store_weather_market_outcome,
+    store_weather_market_outcomes,
 )
 from services.models.weather.outcomes import (
     backfill_ncei_daily_summary_outcomes,
@@ -27,9 +32,7 @@ from services.models.weather.outcomes import (
     store_temperature_outcome,
 )
 from services.models.weather.train import (
-    MIN_REAL_TRAINING_ROWS,
     _canonical_city_code,
-    _label_from_title,
     _load_real_training_rows,
 )
 
@@ -269,79 +272,73 @@ def test_store_temperature_outcome_uses_outcome_source(monkeypatch) -> None:
     assert fake.table_obj.payload["source_product_id"] == "ncei:daily-summaries:USW00094728"
 
 
-def test_label_from_title_handles_greater_less_and_between() -> None:
-    assert _label_from_title("Will the **high temp in NYC** be >75°?", 76) == (1, 75)
-    assert _label_from_title("Will the **high temp in NYC** be <68°?", 68) == (0, 68)
-    assert _label_from_title("Will the **high temp in NYC** be 74-75°?", 75) == (1, 74.5)
-
-
 def test_training_city_alias_matches_nyc_outcomes_to_ny_tickers() -> None:
     assert _canonical_city_code("NYC") == "NY"
     assert _canonical_city_code("NY") == "NY"
 
 
-def test_build_weather_market_outcome_row_labels_threshold_market() -> None:
-    market = {
-        "ticker": "KXHIGHNY-26MAY21-T75",
-        "title": "Will the high temp in NYC be >75°?",
-        "status": "resolved",
-        "close_time": "2026-05-22T04:00:00Z",
-    }
-    actual = {
-        "city_code": "NYC",
-        "outcome_date": "2026-05-21",
-        "high_temp_f": 76,
-        "low_temp_f": 68,
+def settled_market(ticker: str, strike_type: str, result: str, temperature: str) -> dict:
+    return {
+        "ticker": ticker,
+        "status": "finalized",
+        "strike_type": strike_type,
+        "result": result,
+        "expiration_value": temperature,
+        "close_time": "2026-12-25T04:59:00Z",
     }
 
-    outcome = build_weather_market_outcome_row(market, actual)
+
+@pytest.mark.parametrize(
+    ("market", "expected"),
+    [
+        (
+            settled_market("KXHIGHNY-26DEC24-T62", "less", "no", "65.00"),
+            ("HIGH", "NY", "less", 62.0, None, None, 65.0, False),
+        ),
+        (
+            settled_market("KXLOWTNYC-26DEC24-B43.5", "between", "yes", "43.00"),
+            ("LOW", "NY", "between", 43.5, 43.0, 44.0, 43.0, True),
+        ),
+        (
+            settled_market("KXHIGHTDAL-26DEC24-T44", "greater", "yes", "46.00"),
+            ("HIGH", "DAL", "greater", 44.0, None, None, 46.0, True),
+        ),
+        (
+            settled_market("KXHIGHLAX-26DEC24-T71", "greater", "no", "67.00"),
+            ("HIGH", "LA", "greater", 71.0, None, None, 67.0, False),
+        ),
+    ],
+)
+def test_build_weather_market_outcome_row_uses_kalshi_settlement(market, expected) -> None:
+    outcome = build_weather_market_outcome_row(market)
 
     assert outcome is not None
-    assert outcome["ticker"] == "KXHIGHNY-26MAY21-T75"
-    assert outcome["city_code"] == "NY"
-    assert outcome["strike_type"] == "greater"
-    assert outcome["threshold_f"] == pytest.approx(75)
-    assert outcome["actual_value_f"] == pytest.approx(76)
-    assert outcome["yes_resolved"] is True
+    assert (
+        outcome["kind"],
+        outcome["city_code"],
+        outcome["strike_type"],
+        outcome["threshold_f"],
+        outcome["lower_f"],
+        outcome["upper_f"],
+        outcome["actual_value_f"],
+        outcome["yes_resolved"],
+    ) == expected
+    assert outcome["target_date"] == "2026-12-24"
 
 
-def test_build_weather_market_outcome_row_labels_between_market() -> None:
-    market = {
-        "ticker": "KXLOWNY-26MAY21-B67.5",
-        "title": "Will the low temp in NYC be 67-68°?",
-        "status": "resolved",
-    }
-    actual = {
-        "city_code": "NY",
-        "outcome_date": date(2026, 5, 21),
-        "high_temp_f": 76,
-        "low_temp_f": 68,
-    }
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": "active", "result": ""},
+        {"status": "determined"},
+        {"expiration_value": ""},
+        {"strike_type": "custom"},
+    ],
+)
+def test_build_weather_market_outcome_row_skips_unusable_markets(overrides) -> None:
+    market = settled_market("KXHIGHNY-26DEC24-T62", "less", "no", "65.00")
 
-    outcome = build_weather_market_outcome_row(market, actual)
-
-    assert outcome is not None
-    assert outcome["strike_type"] == "between"
-    assert outcome["threshold_f"] == pytest.approx(67.5)
-    assert outcome["lower_f"] == pytest.approx(67)
-    assert outcome["upper_f"] == pytest.approx(68)
-    assert outcome["yes_resolved"] is True
-
-
-def test_build_weather_market_outcome_row_returns_none_for_ambiguous_threshold() -> None:
-    market = {
-        "ticker": "KXHIGHNY-26MAY21-T75",
-        "title": "Will the high temp in NYC settle at 75°?",
-        "status": "resolved",
-    }
-    actual = {
-        "city_code": "NY",
-        "outcome_date": "2026-05-21",
-        "high_temp_f": 76,
-        "low_temp_f": 68,
-    }
-
-    assert build_weather_market_outcome_row(market, actual) is None
+    assert build_weather_market_outcome_row({**market, **overrides}) is None
 
 
 def test_store_weather_market_outcome_upserts_by_ticker(monkeypatch) -> None:
@@ -387,11 +384,11 @@ def test_store_weather_market_outcome_upserts_by_ticker(monkeypatch) -> None:
         "yes_resolved": True,
     }
 
-    assert store_weather_market_outcome(row) == 1
+    assert store_weather_market_outcomes([row]) == 1
 
     assert fake.table_name == "weather_market_outcomes"
     assert fake.table_obj.conflict == "ticker"
-    assert fake.table_obj.payload["ticker"] == "KXHIGHNY-26MAY21-T75"
+    assert fake.table_obj.payload == [row]
 
 
 def test_weather_catalog_row_maps_settled_market_to_resolved() -> None:
@@ -452,109 +449,149 @@ def test_backfill_weather_markets_fetches_and_upserts_unique_rows(monkeypatch) -
     assert upserted_rows[0]["status"] == "resolved"
 
 
-def test_default_weather_series_tickers_include_supported_high_low_markets() -> None:
-    series = default_weather_series_tickers()
+def test_every_weather_series_ticker_can_be_parsed() -> None:
+    parser = WeatherEnsembleEstimator.__new__(WeatherEnsembleEstimator)
+    parsed = [parser._parse_ticker(f"{series}-26DEC24-T50") for series in WEATHER_SERIES_TICKERS]
 
-    assert "KXHIGHNY" in series
-    assert "KXLOWNY" in series
-    assert "KXHIGHMIA" in series
-    assert "KXLOWMIA" in series
+    assert None not in parsed
+    cities = {_canonical_city_code(city) for city in CITY_COORDINATES}
+    assert {(row["kind"], _canonical_city_code(row["city_code"])) for row in parsed} == {
+        (kind, city) for kind in ("HIGH", "LOW") for city in cities
+    }
 
 
-def test_collect_weather_market_outcomes_matches_catalog_to_actuals(monkeypatch) -> None:
+def test_collect_weather_market_outcomes_stores_only_settled_markets(monkeypatch) -> None:
     stored_rows = []
-
     monkeypatch.setattr(
-        "services.models.weather.market_outcomes._fetch_temperature_outcomes",
-        lambda: [
-            {
-                "city_code": "NYC",
-                "outcome_date": "2026-05-21",
-                "high_temp_f": 76,
-                "low_temp_f": 68,
-            }
-        ],
-    )
-    monkeypatch.setattr(
-        "services.models.weather.market_outcomes.store_weather_market_outcome",
-        lambda row: stored_rows.append(row) or 1,
+        "services.models.weather.market_outcomes.store_weather_market_outcomes",
+        lambda rows: stored_rows.extend(rows) or len(rows),
     )
 
     stored = collect_weather_market_outcomes(
         [
-            {
-                "ticker": "KXHIGHNY-26MAY21-T75",
-                "title": "Will the high temp in NYC be >75°?",
-                "status": "resolved",
-            }
+            settled_market("KXHIGHNY-26DEC24-T62", "less", "no", "65.00"),
+            {"ticker": "KXHIGHNY-26DEC26-T62", "status": "active", "result": ""},
         ]
     )
 
     assert stored == 1
-    assert stored_rows[0]["yes_resolved"] is True
+    assert [row["ticker"] for row in stored_rows] == ["KXHIGHNY-26DEC24-T62"]
 
 
-def test_load_real_weather_training_rows_uses_market_outcomes(monkeypatch) -> None:
-    class FakeExecute:
-        def __init__(self, data):
-            self.data = data
+def test_training_labels_every_market_type_as_temperature_above_threshold(monkeypatch) -> None:
+    def outcome(ticker, strike_type, threshold, lower=None, upper=None):
+        return {
+            "ticker": ticker,
+            "kind": "HIGH",
+            "city_code": "NY",
+            "target_date": "2026-12-24",
+            "strike_type": strike_type,
+            "threshold_f": threshold,
+            "lower_f": lower,
+            "upper_f": upper,
+            "actual_value_f": 65.0,
+        }
+
+    tables = {
+        "weather_market_outcomes": [
+            outcome("less", "less", 62),
+            outcome("low", "between", 62.5, 62, 63),
+            outcome("mid", "between", 64.5, 64, 65),
+            outcome("high", "between", 66.5, 66, 67),
+            outcome("greater", "greater", 67),
+        ],
+        "weather_ensemble_snapshots": [
+            {
+                "forecast_issued_at": issued_at,
+                "target_datetime": f"2026-12-24T{hour}:00:00+00:00",
+                "ensemble_member": member,
+                "temperature_c": 10.0 + member + int(hour) / 10,
+            }
+            # The second forecast is from the day itself, so training must ignore it.
+            for issued_at in ("2026-12-23T06:00:00+00:00", "2026-12-24T06:00:00+00:00")
+            for member in (1, 2)
+            for hour in ("06", "18")
+        ],
+        "weather_forecast_archive": [
+            {
+                "forecast_issued_at": "2026-12-22T06:00:00+00:00",
+                "ensemble_member": member,
+                "first_target_datetime": "2026-12-23T23:00:00+00:00",
+                "temperatures_centi_c": [9900, 1500 + member * 100, None, 1200],
+            }
+            for member in (1, 2)
+        ],
+    }
 
     class FakeQuery:
-        def __init__(self, table_name: str):
-            self.table_name = table_name
+        def __init__(self, rows):
+            self.data = rows
 
         def select(self, columns):
             return self
 
-        def limit(self, count):
+        def eq(self, column, value):
+            return self
+
+        gte = lt = eq
+
+        def order(self, column):
+            return self
+
+        def range(self, start, end):
             return self
 
         def execute(self):
-            if self.table_name == "weather_market_outcomes":
-                rows = []
-                for index in range(MIN_REAL_TRAINING_ROWS):
-                    threshold = 75 if index % 2 == 0 else 95
-                    rows.append(
-                        {
-                            "ticker": f"KXHIGHNY-26MAY21-T{threshold}",
-                            "kind": "HIGH",
-                            "city_code": "NY",
-                            "target_date": "2026-05-21",
-                            "strike_type": "greater",
-                            "threshold_f": threshold,
-                            "lower_f": None,
-                            "upper_f": None,
-                            "yes_resolved": index % 2 == 0,
-                        }
-                    )
-                return FakeExecute(rows)
-
-            snapshots = []
-            for member, temperature in enumerate([24.0, 25.0, 26.0], start=1):
-                snapshots.append(
-                    {
-                        "location_lat": 40.783,
-                        "location_lon": -73.967,
-                        "forecast_issued_at": "2026-05-20T00:00:00+00:00",
-                        "target_datetime": "2026-05-21T12:00:00+00:00",
-                        "ensemble_member": member,
-                        "temperature_c": temperature,
-                    }
-                )
-            return FakeExecute(snapshots)
+            return self
 
     class FakeClient:
-        def table(self, table_name):
-            return FakeQuery(table_name)
+        def table(self, name):
+            return FakeQuery(tables[name])
 
     monkeypatch.setattr("services.models.weather.train.get_supabase_client", lambda: FakeClient())
+    monkeypatch.setattr("services.models.weather.train.MIN_REAL_TRAINING_ROWS", 8)
 
     rows = _load_real_training_rows()
 
     assert rows is not None
     x_values, y_values = rows
-    assert len(x_values) == MIN_REAL_TRAINING_ROWS
-    assert set(y_values.tolist()) == {0, 1}
+    # Edges are 61.5, 63.5, 65.5 and 67.5; the actual high of 65 is above two of them.
+    assert y_values.tolist() == [1, 1, 0, 0] * 2
+    assert x_values[:, 4].tolist() == [42.0] * 4 + [18.0] * 4
+    # Archived daily highs are 16 and 17 C. The 99 C reading belongs to the day before.
+    assert x_values[0, 0] == pytest.approx(16.5 - fahrenheit_to_celsius(61.5))
+    assert x_values[4, 0] == pytest.approx(13.3 - fahrenheit_to_celsius(61.5))
+
+
+@pytest.mark.parametrize(
+    ("ticker", "direction", "expected"),
+    [
+        ("KXHIGHMIA-26MAR24-T80", "greater", 0.3),
+        ("KXHIGHMIA-26MAR24-T80", "less", 0.4),
+        ("KXHIGHMIA-26MAR24-B80.5", None, 0.6 - 0.2),
+    ],
+)
+def test_estimator_reads_thresholds_the_way_training_labels_them(
+    monkeypatch, ticker, direction, expected
+) -> None:
+    above = {79.5: 0.6, 80.5: 0.3, 81.5: 0.2}
+    rows = [
+        {
+            "forecast_issued_at": "2026-03-23T00:00:00+00:00",
+            "ensemble_member": 1,
+            "temperature_c": 28.0,
+        }
+    ]
+    monkeypatch.setattr("services.models.weather.estimator.get_recent_models", lambda name: [])
+    estimator = WeatherEnsembleEstimator()
+    estimator.model = object()
+    monkeypatch.setattr(estimator, "_fetch_latest_ensemble_rows", lambda parsed, as_of: rows)
+    monkeypatch.setattr(estimator, "_resolve_threshold_strike_type", lambda ticker: direction)
+    monkeypatch.setattr(
+        estimator, "_predict_greater_than", lambda stats, hours, threshold: above[threshold]
+    )
+
+    assert estimator.estimate(make_market(ticker), make_features()) == pytest.approx(expected)
 
 
 def test_estimator_clips_output_to_valid_range(monkeypatch) -> None:

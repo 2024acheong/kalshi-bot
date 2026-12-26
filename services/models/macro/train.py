@@ -24,6 +24,7 @@ from services.models.macro.features import (
 )
 from services.models.shared.artifact_store import save_artifact
 from services.models.shared.model_registry import get_supabase_client, register_model
+from services.models.shared.pagination import fetch_all_rows
 
 LOGGER = logging.getLogger(__name__)
 MODEL_NAME = "macro_threshold_model"
@@ -61,15 +62,12 @@ def _load_indicator_rows_by_series(fred_series_ids: set[str]) -> dict[str, list[
     client = get_supabase_client()
     rows_by_series: dict[str, list[dict[str, Any]]] = {}
     for fred_series_id in fred_series_ids:
-        response = (
-            client.table("macro_indicator_series")
+        rows_by_series[fred_series_id] = fetch_all_rows(
+            lambda series_id=fred_series_id: client.table("macro_indicator_series")
             .select("observation_date,value")
-            .eq("series_id", fred_series_id)
+            .eq("series_id", series_id)
             .order("observation_date", desc=False)
-            .limit(5000)
-            .execute()
         )
-        rows_by_series[fred_series_id] = getattr(response, "data", None) or []
     return rows_by_series
 
 
@@ -80,13 +78,12 @@ def _load_real_training_rows() -> tuple[np.ndarray, np.ndarray] | None:
     Features are computed only from FRED-derived metric observations strictly
     before the outcome's target observation date to avoid leaking the actual.
     """
-    response = (
-        get_supabase_client()
-        .table("macro_market_outcomes")
+    client = get_supabase_client()
+    outcome_rows = fetch_all_rows(
+        lambda: client.table("macro_market_outcomes")
         .select("ticker,metric_id,fred_series_id,target_date,threshold,yes_resolved")
-        .execute()
+        .order("ticker", desc=False)
     )
-    outcome_rows = getattr(response, "data", None) or []
     if not outcome_rows:
         LOGGER.warning("No macro_market_outcomes rows available for real training.")
         return None
