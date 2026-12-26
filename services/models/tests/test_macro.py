@@ -456,7 +456,7 @@ def test_fetch_macro_markets_defaults_include_settled_and_archived(monkeypatch) 
         return [{"ticker": "KXCPI-26SEP-T0.6", "status": status, "source": params.get("status")}]
 
     monkeypatch.setattr(
-        "services.models.macro.backfill_markets._fetch_market_pages", fake_pages
+        "services.models.shared.kalshi_markets._fetch_market_pages", fake_pages
     )
 
     markets = fetch_macro_markets(series_tickers=["KXCPI"])

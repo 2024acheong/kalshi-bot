@@ -3,31 +3,39 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from services.models.shared.kalshi_markets import fetch_kalshi_markets
 from services.models.shared.model_registry import get_supabase_client
-from services.models.weather.estimator import CITY_COORDINATES
 
 LOGGER = logging.getLogger(__name__)
-KALSHI_MARKETS_URL = "https://api.elections.kalshi.com/trade-api/v2/markets"
 DEFAULT_STATUSES = ["closed", "settled"]
 
 
-def default_weather_series_tickers() -> list[str]:
-    city_codes = sorted({city for city in CITY_COORDINATES if city != "NYC"})
-    return [
-        series_ticker
-        for city_code in city_codes
-        for series_ticker in (f"KXHIGH{city_code}", f"KXLOW{city_code}")
-    ]
+# Kalshi's naming is not regular, so these are listed instead of built from city codes.
+WEATHER_SERIES_TICKERS = [
+    "KXHIGHNY",
+    "KXHIGHCHI",
+    "KXHIGHMIA",
+    "KXHIGHAUS",
+    "KXHIGHPHIL",
+    "KXHIGHTDAL",
+    "KXHIGHTHOU",
+    "KXHIGHLAX",
+    "KXLOWTNYC",
+    "KXLOWTCHI",
+    "KXLOWTMIA",
+    "KXLOWTAUS",
+    "KXLOWTPHIL",
+    "KXLOWTDAL",
+    "KXLOWTHOU",
+    "KXLOWTLAX",
+]
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -69,43 +77,6 @@ def catalog_row_from_kalshi_market(market: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fetch_kalshi_markets(
-    series_ticker: str,
-    status: str,
-    *,
-    limit: int = 200,
-    max_retries: int = 3,
-) -> list[dict[str, Any]]:
-    markets: list[dict[str, Any]] = []
-    cursor: str | None = None
-    with httpx.Client(timeout=30.0) as client:
-        while True:
-            params = {"series_ticker": series_ticker, "status": status, "limit": limit}
-            if cursor:
-                params["cursor"] = cursor
-            for attempt in range(max_retries + 1):
-                response = client.get(KALSHI_MARKETS_URL, params=params)
-                if response.status_code != 429 or attempt >= max_retries:
-                    break
-                retry_after = response.headers.get("retry-after")
-                sleep_seconds = float(retry_after) if retry_after else 2.0 * (attempt + 1)
-                LOGGER.info(
-                    "Rate limited by Kalshi for %s status=%s; sleeping %.1fs",
-                    series_ticker,
-                    status,
-                    sleep_seconds,
-                )
-                time.sleep(sleep_seconds)
-            response.raise_for_status()
-            payload = response.json()
-            page_markets = payload.get("markets") or []
-            markets.extend(page_markets)
-            cursor = payload.get("cursor") or None
-            if not cursor:
-                break
-    return markets
-
-
 def upsert_market_catalog_rows(rows: list[dict[str, Any]]) -> int:
     if not rows:
         return 0
@@ -119,14 +90,20 @@ def upsert_market_catalog_rows(rows: list[dict[str, Any]]) -> int:
     return upserted
 
 
-def backfill_weather_markets(
+def fetch_weather_markets(
     series_tickers: list[str] | None = None,
     statuses: list[str] | None = None,
-) -> int:
-    series_tickers = series_tickers or default_weather_series_tickers()
+) -> list[dict[str, Any]]:
+    """
+    Fetch weather markets as Kalshi returns them.
+
+    Kalshi's archive of older markets is left out: training also needs our own
+    forecasts from before each market's date, and those do not go back that far.
+    """
+    series_tickers = series_tickers or WEATHER_SERIES_TICKERS
     statuses = statuses or DEFAULT_STATUSES
 
-    rows_by_ticker: dict[str, dict[str, Any]] = {}
+    markets_by_ticker: dict[str, dict[str, Any]] = {}
     for series_ticker in series_tickers:
         for status in statuses:
             try:
@@ -146,12 +123,23 @@ def backfill_weather_markets(
                 status,
             )
             for market in markets:
-                row = catalog_row_from_kalshi_market(market)
-                rows_by_ticker[row["ticker"]] = row
+                markets_by_ticker[str(market["ticker"])] = market
+    return list(markets_by_ticker.values())
 
-    stored = upsert_market_catalog_rows(list(rows_by_ticker.values()))
+
+def store_weather_markets(markets: list[dict[str, Any]]) -> int:
+    stored = upsert_market_catalog_rows(
+        [catalog_row_from_kalshi_market(market) for market in markets]
+    )
     LOGGER.info("Upserted %s weather market_catalog rows", stored)
     return stored
+
+
+def backfill_weather_markets(
+    series_tickers: list[str] | None = None,
+    statuses: list[str] | None = None,
+) -> int:
+    return store_weather_markets(fetch_weather_markets(series_tickers, statuses))
 
 
 def main() -> None:

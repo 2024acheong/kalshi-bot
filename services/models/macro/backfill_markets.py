@@ -3,21 +3,20 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from services.models.shared.kalshi_markets import (
+    fetch_historical_kalshi_markets,
+    fetch_kalshi_markets,
+)
 from services.models.shared.model_registry import get_supabase_client
 
 LOGGER = logging.getLogger(__name__)
-KALSHI_MARKETS_URL = "https://api.elections.kalshi.com/trade-api/v2/markets"
-KALSHI_HISTORICAL_MARKETS_URL = "https://api.elections.kalshi.com/trade-api/v2/historical/markets"
 MACRO_SERIES_TICKERS = ["KXCPI", "KXCPIYOY", "KXGDP", "KXPAYROLLS", "KXU3", "KXFED"]
 DEFAULT_STATUSES = ["open", "closed", "settled"]
 
@@ -62,66 +61,6 @@ def catalog_row_from_kalshi_market(market: dict[str, Any]) -> dict[str, Any]:
         "status": _catalog_status(market.get("status"), market.get("result")),
         "synced_at": synced_at.isoformat(),
     }
-
-
-def _fetch_market_pages(
-    url: str,
-    params: dict[str, Any],
-    *,
-    label: str,
-    max_retries: int = 3,
-) -> list[dict[str, Any]]:
-    markets: list[dict[str, Any]] = []
-    cursor: str | None = None
-    with httpx.Client(timeout=30.0) as client:
-        while True:
-            page_params = {**params, "cursor": cursor} if cursor else params
-            for attempt in range(max_retries + 1):
-                response = client.get(url, params=page_params)
-                if response.status_code != 429 or attempt >= max_retries:
-                    break
-                retry_after = response.headers.get("retry-after")
-                sleep_seconds = float(retry_after) if retry_after else 2.0 * (attempt + 1)
-                LOGGER.info("Rate limited by Kalshi for %s; sleeping %.1fs", label, sleep_seconds)
-                time.sleep(sleep_seconds)
-            response.raise_for_status()
-            payload = response.json()
-            markets.extend(payload.get("markets") or [])
-            cursor = payload.get("cursor") or None
-            if not cursor:
-                break
-    return markets
-
-
-def fetch_kalshi_markets(
-    series_ticker: str,
-    status: str,
-    *,
-    limit: int = 1000,
-) -> list[dict[str, Any]]:
-    return _fetch_market_pages(
-        KALSHI_MARKETS_URL,
-        {"series_ticker": series_ticker, "status": status, "limit": limit},
-        label=f"{series_ticker} status={status}",
-    )
-
-
-def fetch_historical_kalshi_markets(
-    series_ticker: str,
-    *,
-    limit: int = 1000,
-) -> list[dict[str, Any]]:
-    """
-    Fetch markets that settled before Kalshi's historical cutoff.
-
-    Kalshi drops these from /markets, so status=settled there only returns
-    recently settled markets.
-    """
-    return _fetch_market_pages(
-        KALSHI_HISTORICAL_MARKETS_URL,
-        {"series_ticker": series_ticker, "limit": limit},
-        label=f"{series_ticker} historical",
-    )
 
 
 def upsert_market_catalog_rows(rows: list[dict[str, Any]]) -> int:
