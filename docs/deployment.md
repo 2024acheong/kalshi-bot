@@ -39,12 +39,37 @@ For each Railway service, point config-as-code at the matching file path, for ex
 
 The root `nixpacks.toml` forces Railway's Nixpacks builder to include Python even though the monorepo also has Node workspace files.
 
+## Database
+
+Apply every file in `infra/migrations`, in filename order, before starting any service. They work on an empty Supabase project, and running them again is safe:
+
+```bash
+for f in infra/migrations/*.sql; do psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"; done
+```
+
+Without `psql`, paste each file into the Supabase SQL Editor instead.
+
+### Automatic cleanup
+
+`0013_data_retention.sql` schedules cleanup inside the database with `pg_cron`:
+
+| Data | Kept |
+| --- | --- |
+| `market_snapshots` | 7 days, up to 200,000 rows |
+| Rejected orders and their signals | 3 days, up to 25,000 orders |
+| Hourly weather forecasts | 4 days, then moved to `weather_forecast_archive` in a compact form |
+| Worker heartbeats | 2 days |
+| Other system events | 30 days |
+
+Other orders, fills, positions, the paper ledger and the weather archive are kept permanently, so check the database size now and then. To change a limit, edit the function defaults in a new migration.
+
 ## Required Variables
 
 Set these on Railway services that need them:
 
 - `SUPABASE_URL`
 - `SUPABASE_SECRET_KEY` or `SUPABASE_SERVICE_KEY`
+- `DATABASE_URL` for the worker: the Supabase **Session pooler** connection string (port 5432). Without it, the worker does not save price snapshots.
 - `KALSHI_API_KEY`
 - `KALSHI_PRIVATE_KEY_FILE` or equivalent mounted secret path
 - `KALSHI_USE_DEMO=true`
