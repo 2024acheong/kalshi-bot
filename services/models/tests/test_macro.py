@@ -9,6 +9,7 @@ from core.schemas.market import FeatureVector, MarketState, MarketStatus
 from services.models.macro.backfill_markets import (
     backfill_macro_markets,
     catalog_row_from_kalshi_market,
+    fetch_macro_markets,
 )
 from services.models.macro.estimator import MacroEstimator
 from services.models.macro.features import (
@@ -16,8 +17,9 @@ from services.models.macro.features import (
     compute_trend_features,
     derive_metric_observations,
 )
-from services.models.macro.outcomes import build_outcome_row
+from services.models.macro.outcomes import build_outcome_row, collect_macro_market_outcomes
 from services.models.macro.train import MIN_REAL_TRAINING_ROWS, _load_real_training_rows
+from services.models.shared.pagination import fetch_all_rows
 
 
 def make_market(ticker: str) -> MarketState:
@@ -221,7 +223,8 @@ def test_clean_observations_sorts_and_skips_nulls() -> None:
 def test_build_outcome_row_labels_resolved_cpi_market() -> None:
     market = {
         "ticker": "KXCPI-26SEP-T0.6",
-        "status": "resolved",
+        "status": "finalized",
+        "result": "yes",
         "close_time": "2026-10-14T12:25:00Z",
     }
     rows = [
@@ -244,14 +247,14 @@ def test_build_outcome_row_labels_resolved_cpi_market() -> None:
 
 
 def test_build_outcome_row_returns_none_when_actual_not_available() -> None:
-    market = {"ticker": "KXU3-26NOV-T4.5", "status": "resolved"}
+    market = {"ticker": "KXU3-26NOV-T4.5", "status": "finalized", "result": "yes"}
     rows = [{"observation_date": "2026-10-01", "value": 4.4}]
 
     assert build_outcome_row(market, rows) is None
 
 
 def test_build_outcome_row_normalizes_payroll_threshold_to_thousands() -> None:
-    market = {"ticker": "KXPAYROLLS-26FEB-T90000", "status": "resolved"}
+    market = {"ticker": "KXPAYROLLS-26FEB-T90000", "status": "finalized", "result": "yes"}
     rows = [
         {"observation_date": "2026-01-01", "value": 159000.0},
         {"observation_date": "2026-02-01", "value": 159125.0},
@@ -286,6 +289,9 @@ def test_load_real_training_rows_uses_real_outcomes_when_sufficient(monkeypatch)
             return self
 
         def limit(self, count):
+            return self
+
+        def range(self, start, end):
             return self
 
         def execute(self):
@@ -349,6 +355,9 @@ def test_load_real_training_rows_falls_back_when_classes_missing(monkeypatch) ->
             return self
 
         def limit(self, count):
+            return self
+
+        def range(self, start, end):
             return self
 
         def execute(self):
@@ -436,3 +445,132 @@ def test_backfill_macro_markets_fetches_and_upserts_unique_rows(monkeypatch) -> 
     assert fetched_calls == [("KXCPI", "open"), ("KXCPI", "closed")]
     assert stored_rows[0]["ticker"] == "KXCPI-26SEP-T0.6"
     assert stored_rows[0]["status"] == "closed"
+
+
+def test_fetch_macro_markets_defaults_include_settled_and_archived(monkeypatch) -> None:
+    requests = []
+
+    def fake_pages(url, params, *, label):
+        requests.append((url.rsplit("/v2", 1)[1], params.get("status")))
+        status = "active" if params.get("status") == "open" else "finalized"
+        return [{"ticker": "KXCPI-26SEP-T0.6", "status": status, "source": params.get("status")}]
+
+    monkeypatch.setattr(
+        "services.models.macro.backfill_markets._fetch_market_pages", fake_pages
+    )
+
+    markets = fetch_macro_markets(series_tickers=["KXCPI"])
+
+    assert requests == [
+        ("/historical/markets", None),
+        ("/markets", "open"),
+        ("/markets", "closed"),
+        ("/markets", "settled"),
+    ]
+    assert [market["source"] for market in markets] == ["settled"]
+
+
+def test_build_outcome_row_uses_kalshi_result_over_revised_fred_value() -> None:
+    market = {"ticker": "KXU3-26SEP-T4.4", "status": "finalized", "result": "no"}
+    rows = [{"observation_date": "2026-09-01", "value": 4.5}]
+
+    outcome = build_outcome_row(market, rows)
+
+    assert outcome is not None
+    assert outcome["actual_value"] == 4.5
+    assert outcome["yes_resolved"] is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"status": "active", "result": ""},
+        {"status": "determined"},
+        {"result": "scalar"},
+        {"strike_type": "less"},
+    ],
+)
+def test_build_outcome_row_skips_markets_without_a_final_usable_result(overrides) -> None:
+    market = {"ticker": "KXU3-26SEP-T4.4", "status": "finalized", "result": "yes", **overrides}
+    rows = [{"observation_date": "2026-09-01", "value": 4.5}]
+
+    assert build_outcome_row(market, rows) is None
+
+
+@pytest.mark.parametrize(
+    ("ticker", "expected_date", "expected_value"),
+    [
+        ("KXGDP-26JUL30-T3.0", "2026-04-01", 2.0),
+        ("KXGDP-26JAN30-T3.0", "2025-10-01", 4.0),
+    ],
+)
+def test_gdp_release_maps_to_previous_quarter(ticker, expected_date, expected_value) -> None:
+    rows = [
+        {"observation_date": "2025-10-01", "value": 4.0},
+        {"observation_date": "2026-01-01", "value": 1.0},
+        {"observation_date": "2026-04-01", "value": 2.0},
+        {"observation_date": "2026-07-01", "value": 3.0},
+    ]
+
+    outcome = build_outcome_row({"ticker": ticker, "status": "finalized", "result": "no"}, rows)
+
+    assert outcome is not None
+    assert (outcome["target_date"], outcome["actual_value"]) == (expected_date, expected_value)
+
+
+def test_fed_market_uses_rate_effective_after_the_meeting() -> None:
+    market = {
+        "ticker": "KXFED-26SEP-T3.75",
+        "status": "finalized",
+        "result": "no",
+        "close_time": "2026-09-16T17:55:00Z",
+    }
+    rows = [{"observation_date": "2026-09-16", "value": 4.0}]
+    assert build_outcome_row(market, rows) is None
+
+    rows.append({"observation_date": "2026-09-17", "value": 3.75})
+    outcome = build_outcome_row(market, rows)
+
+    assert outcome is not None
+    assert (outcome["target_date"], outcome["actual_value"]) == ("2026-09-17", 3.75)
+
+
+def test_collect_outcomes_stores_only_settled_supported_markets(monkeypatch) -> None:
+    stored = []
+
+    def fake_store(outcomes):
+        stored.extend(outcomes)
+        return len(outcomes)
+
+    monkeypatch.setattr(
+        "services.models.macro.outcomes._fetch_indicator_rows",
+        lambda series_id: [{"observation_date": "2026-09-01", "value": 4.5}],
+    )
+    monkeypatch.setattr(
+        "services.models.macro.outcomes.store_macro_market_outcomes", fake_store
+    )
+
+    count = collect_macro_market_outcomes(
+        [
+            {"ticker": "KXU3-26SEP-T4.4", "status": "finalized", "result": "yes"},
+            {"ticker": "KXU3-26DEC-T4.4", "status": "active", "result": ""},
+            {"ticker": "KXU3-UNKNOWN", "status": "finalized", "result": "yes"},
+        ]
+    )
+
+    assert count == 1
+    assert [row["ticker"] for row in stored] == ["KXU3-26SEP-T4.4"]
+
+
+def test_fetch_all_rows_reads_past_the_supabase_page_limit() -> None:
+    table = [{"id": index} for index in range(2500)]
+
+    class FakeQuery:
+        def range(self, start, end):
+            self.data = table[start : end + 1]
+            return self
+
+        def execute(self):
+            return self
+
+    assert fetch_all_rows(FakeQuery) == table

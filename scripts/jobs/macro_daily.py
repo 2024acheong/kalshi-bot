@@ -7,7 +7,7 @@ from _bootstrap import add_repo_paths
 
 add_repo_paths()
 
-from services.models.macro.backfill_markets import backfill_macro_markets
+from services.models.macro.backfill_markets import fetch_macro_markets, store_macro_markets
 from services.models.macro.features import FRED_SERIES_OF_INTEREST
 from services.models.macro.ingestion import run_ingestion_for_series
 from services.models.macro.outcomes import collect_macro_market_outcomes
@@ -21,8 +21,9 @@ def main() -> None:
         raise RuntimeError("FRED_API_KEY is required for macro_daily")
 
     run_ingestion_for_series(sorted(FRED_SERIES_OF_INTEREST), fred_api_key)
-    backfill_macro_markets(statuses=["open", "closed"])
-    collect_macro_market_outcomes()
+    markets = fetch_macro_markets()
+    store_macro_markets(markets)
+    collect_macro_market_outcomes(markets)
     result = train_macro_model()
     logging.info("Registered macro model version=%s metrics=%s", result["version"], result["metrics"])
 
