@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
 from core.schemas.market import MarketState, MarketStatus
+from worker.orderbook import OrderBook
 
 
 def _parse_datetime(value: Any) -> datetime | None:
@@ -60,202 +62,116 @@ def _first_present(*values: Any) -> Any:
     return None
 
 
+def _bid_side(price: Any, size: Any) -> tuple[Decimal | None, int | None]:
+    """Kalshi reports a side without bids as a price of 0."""
+    bid = _parse_price(price)
+    if bid is None or bid <= 0:
+        return None, None
+    return bid, _parse_int(size)
+
+
+def _ask_side(price: Any, size: Any) -> tuple[Decimal | None, int | None]:
+    """Kalshi reports a side without asks as a price of 1, or 0 in a new market."""
+    ask = _parse_price(price)
+    if ask is None or not 0 < ask < 1:
+        return None, None
+    return ask, _parse_int(size)
+
+
+def _opposite_price(price: Decimal | None) -> Decimal | None:
+    return None if price is None else 1 - price
+
+
 def normalize_market(raw_market: dict[str, Any], *, source: str) -> MarketState:
-    timestamp = (
-        _parse_datetime(raw_market.get("last_price_ts"))
-        or _parse_datetime(raw_market.get("updated_time"))
-        or _parse_datetime(raw_market.get("updated_at"))
-        or datetime.now(timezone.utc)
+    """
+    Convert a market from Kalshi's REST API, which returns the quotes of this moment.
+    """
+    yes_bid, yes_bid_size = _bid_side(
+        _first_present(raw_market.get("yes_bid_dollars"), raw_market.get("yes_bid")),
+        _first_present(raw_market.get("yes_bid_size_fp"), raw_market.get("yes_bid_size")),
     )
-    yes_bid_size = _parse_int(
-        _first_present(raw_market.get("yes_bid_size"), raw_market.get("yes_bid_size_fp"))
-    )
-    yes_ask_size = _parse_int(
-        _first_present(raw_market.get("yes_ask_size"), raw_market.get("yes_ask_size_fp"))
-    )
-    no_bid_size = _parse_int(
-        _first_present(raw_market.get("no_bid_size"), raw_market.get("no_bid_size_fp"))
-    )
-    no_ask_size = _parse_int(
-        _first_present(raw_market.get("no_ask_size"), raw_market.get("no_ask_size_fp"))
+    yes_ask, yes_ask_size = _ask_side(
+        _first_present(raw_market.get("yes_ask_dollars"), raw_market.get("yes_ask")),
+        _first_present(raw_market.get("yes_ask_size_fp"), raw_market.get("yes_ask_size")),
     )
     return MarketState(
         ticker=str(raw_market["ticker"]),
-        timestamp=timestamp,
-        yes_bid=_parse_price(
-            _first_present(raw_market.get("yes_bid"), raw_market.get("yes_bid_dollars"))
-        ),
-        yes_ask=_parse_price(
-            _first_present(raw_market.get("yes_ask"), raw_market.get("yes_ask_dollars"))
-        ),
+        # Not updated_time: Kalshi leaves that unchanged when only the quotes move.
+        timestamp=datetime.now(timezone.utc),
+        yes_bid=yes_bid,
+        yes_ask=yes_ask,
         yes_bid_size=yes_bid_size,
         yes_ask_size=yes_ask_size,
         last_price=_parse_price(
-            _first_present(raw_market.get("last_price"), raw_market.get("last_price_dollars"))
+            _first_present(raw_market.get("last_price_dollars"), raw_market.get("last_price"))
         ),
-        volume_24h=_parse_int(raw_market.get("volume") or raw_market.get("volume_24h")),
-        open_interest=_parse_int(raw_market.get("open_interest")),
+        # The total, not volume_24h_fp, because websocket updates only carry the total.
+        volume_24h=_parse_int(_first_present(raw_market.get("volume_fp"), raw_market.get("volume"))),
+        open_interest=_parse_int(
+            _first_present(raw_market.get("open_interest_fp"), raw_market.get("open_interest"))
+        ),
         close_time=_parse_datetime(raw_market.get("close_time")),
         status=_parse_status(raw_market.get("status")),
         source=source,
-        raw_sequence=_parse_int(raw_market.get("seq") or raw_market.get("sequence")),
-        no_bid=_parse_price(
-            _first_present(raw_market.get("no_bid"), raw_market.get("no_bid_dollars"))
-        ),
-        no_ask=_parse_price(
-            _first_present(raw_market.get("no_ask"), raw_market.get("no_ask_dollars"))
-        ),
-        no_bid_size=no_bid_size if no_bid_size is not None else yes_ask_size,
-        no_ask_size=no_ask_size if no_ask_size is not None else yes_bid_size,
-    )
-
-
-def normalize_ws_ticker_message(msg: dict[str, Any]) -> MarketState | None:
-    message_type = msg.get("type")
-    if message_type == "orderbook_snapshot":
-        return _normalize_ws_orderbook_snapshot(msg)
-
-    if message_type != "ticker":
-        return None
-    ticker = msg.get("market_ticker")
-    payload = msg.get("msg")
-    if ticker is None or not isinstance(payload, dict):
-        return None
-    timestamp = (
-        _parse_datetime(payload.get("time"))
-        or _parse_datetime(payload.get("ts"))
-        or datetime.now(timezone.utc)
-    )
-    yes_bid_size = _parse_int(
-        _first_present(payload.get("yes_bid_size"), payload.get("yes_bid_size_fp"))
-    )
-    yes_ask_size = _parse_int(
-        _first_present(payload.get("yes_ask_size"), payload.get("yes_ask_size_fp"))
-    )
-    no_bid_size = _parse_int(
-        _first_present(payload.get("no_bid_size"), payload.get("no_bid_size_fp"))
-    )
-    no_ask_size = _parse_int(
-        _first_present(payload.get("no_ask_size"), payload.get("no_ask_size_fp"))
-    )
-    return MarketState(
-        ticker=str(ticker),
-        timestamp=timestamp,
-        yes_bid=_parse_price(
-            _first_present(payload.get("yes_bid"), payload.get("yes_bid_dollars"))
-        ),
-        yes_ask=_parse_price(
-            _first_present(payload.get("yes_ask"), payload.get("yes_ask_dollars"))
-        ),
-        yes_bid_size=yes_bid_size,
-        yes_ask_size=yes_ask_size,
-        last_price=_parse_price(
-            _first_present(
-                payload.get("last_price"),
-                payload.get("last_price_dollars"),
-                payload.get("price"),
-                payload.get("price_dollars"),
-            )
-        ),
-        volume_24h=_parse_int(
-            payload.get("volume") or payload.get("volume_fp") or payload.get("dollar_volume")
-        ),
-        open_interest=_parse_int(
-            payload.get("open_interest")
-            or payload.get("open_interest_fp")
-            or payload.get("dollar_open_interest")
-        ),
-        close_time=None,
-        status=MarketStatus.OPEN,
-        source="websocket",
-        raw_sequence=_parse_int(msg.get("seq")),
-        no_bid=_parse_price(
-            _first_present(payload.get("no_bid"), payload.get("no_bid_dollars"))
-        ),
-        no_ask=_parse_price(
-            _first_present(payload.get("no_ask"), payload.get("no_ask_dollars"))
-        ),
-        no_bid_size=no_bid_size if no_bid_size is not None else yes_ask_size,
-        no_ask_size=no_ask_size if no_ask_size is not None else yes_bid_size,
-    )
-
-
-def _normalize_ws_orderbook_snapshot(msg: dict[str, Any]) -> MarketState | None:
-    ticker = msg.get("market_ticker")
-    payload = msg.get("msg")
-    if ticker is None or not isinstance(payload, dict):
-        return None
-
-    yes_book = _parse_orderbook_side(payload.get("yes"))
-    no_book = _parse_orderbook_side(payload.get("no"))
-    yes_bid_price, yes_bid_size = _best_book_level(yes_book)
-    no_bid_price, no_bid_size = _best_book_level(no_book)
-    yes_ask = Decimal("1") - no_bid_price if no_bid_price is not None else None
-    no_ask = Decimal("1") - yes_bid_price if yes_bid_price is not None else None
-
-    timestamp = (
-        _parse_datetime(payload.get("time"))
-        or _parse_datetime(payload.get("ts"))
-        or datetime.now(timezone.utc)
-    )
-    return MarketState(
-        ticker=str(ticker),
-        timestamp=timestamp,
-        yes_bid=yes_bid_price,
-        yes_ask=yes_ask,
-        yes_bid_size=yes_bid_size,
-        yes_ask_size=no_bid_size,
-        last_price=None,
-        volume_24h=None,
-        open_interest=None,
-        close_time=None,
-        status=MarketStatus.OPEN,
-        source="websocket",
-        raw_sequence=_parse_int(msg.get("seq")),
-        no_bid=no_bid_price,
-        no_ask=no_ask,
-        no_bid_size=no_bid_size,
+        no_bid=_opposite_price(yes_ask),
+        no_ask=_opposite_price(yes_bid),
+        no_bid_size=yes_ask_size,
         no_ask_size=yes_bid_size,
     )
 
 
-def _parse_orderbook_side(levels: Any) -> dict[int, int]:
-    if not isinstance(levels, list):
-        return {}
+def apply_ticker_message(market: MarketState, payload: dict[str, Any]) -> MarketState:
+    """
+    Update the trade statistics from a ticker message.
 
-    book: dict[int, int] = {}
-    for level in levels:
-        parsed = _parse_book_level(level)
-        if parsed is None:
-            continue
-        price_cents, quantity = parsed
-        if quantity > 0:
-            book[price_cents] = quantity
-    return book
-
-
-def _parse_book_level(level: Any) -> tuple[int, int] | None:
-    if isinstance(level, dict):
-        price = level.get("price") or level.get("price_cents")
-        quantity = level.get("quantity") or level.get("qty") or level.get("size")
-    elif isinstance(level, (list, tuple)) and len(level) >= 2:
-        price = level[0]
-        quantity = level[1]
-    else:
-        return None
-
-    parsed_price = _parse_int(price)
-    parsed_quantity = _parse_int(quantity)
-    if parsed_price is None or parsed_quantity is None:
-        return None
-    return parsed_price, parsed_quantity
+    Its quotes are left out: they arrive separately from the order book updates, so
+    they can be older than the book.
+    """
+    last_price = _parse_price(payload.get("price_dollars"))
+    volume = _parse_int(payload.get("volume_fp"))
+    open_interest = _parse_int(payload.get("open_interest_fp"))
+    return replace(
+        market,
+        last_price=market.last_price if last_price is None else last_price,
+        volume_24h=market.volume_24h if volume is None else volume,
+        open_interest=market.open_interest if open_interest is None else open_interest,
+    )
 
 
-def _best_book_level(book: dict[int, int]) -> tuple[Decimal | None, int | None]:
-    if not book:
-        return None, None
-    price_cents = max(book)
-    return Decimal(price_cents) / Decimal("100"), book[price_cents]
+def market_from_orderbook(
+    orderbook: OrderBook,
+    market: MarketState,
+    message: dict[str, Any],
+) -> MarketState:
+    """
+    Combine the quotes of a live order book with the other details known about a market.
+    """
+    yes_bid, yes_bid_size = orderbook.best_bid("yes")
+    no_bid, no_bid_size = orderbook.best_bid("no")
+    # Sizes can be fractional. Only whole contracts are traded here.
+    yes_size = None if yes_bid_size is None else int(yes_bid_size)
+    no_size = None if no_bid_size is None else int(no_bid_size)
+    return replace(
+        market,
+        timestamp=_message_time(message),
+        yes_bid=yes_bid,
+        yes_ask=_opposite_price(no_bid),
+        yes_bid_size=yes_size,
+        yes_ask_size=no_size,
+        no_bid=no_bid,
+        no_ask=_opposite_price(yes_bid),
+        no_bid_size=no_size,
+        no_ask_size=yes_size,
+        source="websocket",
+        raw_sequence=_parse_int(message.get("seq")),
+    )
+
+
+def _message_time(message: dict[str, Any]) -> datetime:
+    ts_ms = message["msg"].get("ts_ms")
+    if ts_ms is None:
+        return datetime.now(timezone.utc)
+    return datetime.fromtimestamp(int(ts_ms) / 1000, timezone.utc)
 
 
 def market_catalog_row(raw_market: dict[str, Any], market: MarketState) -> dict[str, Any]:

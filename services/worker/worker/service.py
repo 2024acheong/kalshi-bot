@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -16,7 +16,7 @@ try:
 except ImportError:  # pragma: no cover - allows tests to run without optional deps installed
     Redis = None
 
-from core.schemas.market import MarketState, MarketStatus
+from core.schemas.market import MarketState
 from worker.cache import InMemoryMarketCache, MarketCache, RedisMarketCache
 from worker.config import WorkerSettings
 from worker.kalshi import (
@@ -25,7 +25,8 @@ from worker.kalshi import (
     KalshiWebSocketClient,
     SequenceGapError,
 )
-from worker.normalizer import normalize_market, normalize_ws_ticker_message
+from worker.normalizer import apply_ticker_message, market_from_orderbook, normalize_market
+from worker.orderbook import OrderBook
 from worker.repository import InMemoryMarketRepository, MarketRepository, PostgresMarketRepository
 
 
@@ -59,8 +60,10 @@ class IngestionService:
         self._using_websocket = False
         self._last_update_at: dict[str, datetime] = {}
         self._stale_alerted_tickers: set[str] = set()
-        self._orderbooks: dict[str, dict[str, dict[int, int]]] = {}
+        self._orderbooks: dict[str, OrderBook] = {}
         self._catalog_markets: dict[str, MarketState] = {}
+        self._latest_markets: dict[str, MarketState] = {}
+        self._unsaved_tickers: set[str] = set()
         self._websocket_client = websocket_client or KalshiWebSocketClient(
             tickers=tickers,
             on_market_update=self._handle_websocket_message,
@@ -85,6 +88,7 @@ class IngestionService:
             self._run_websocket_loop(),
             self._rest_fallback_loop(),
             self._staleness_loop(),
+            self._snapshot_loop(),
         )
 
     def stop(self) -> None:
@@ -113,8 +117,10 @@ class IngestionService:
         for ticker in removed:
             self._last_update_at.pop(ticker, None)
             self._stale_alerted_tickers.discard(ticker)
-            self._orderbooks.pop(ticker, None)
             self._catalog_markets.pop(ticker, None)
+            self._latest_markets.pop(ticker, None)
+        # This reconnects, and the new connection sends every book again.
+        self._orderbooks.clear()
         await self._websocket_client.update_tickers(tickers)
         self._logger.info("Watched tickers changed: added=%s removed=%s", added, removed)
 
@@ -189,29 +195,40 @@ class IngestionService:
             await self._sleep_while_running(self.STALENESS_CHECK_INTERVAL_SECONDS)
 
     async def _handle_websocket_message(self, message: dict[str, Any]) -> None:
-        if message.get("type") == "orderbook_snapshot":
-            self._store_orderbook_snapshot(message)
-
-        market = normalize_ws_ticker_message(message)
-        if market is None and message.get("type") == "orderbook_delta":
-            market = self._apply_orderbook_delta(message)
-
-        if market is None:
-            self._logger.debug(
-                "Observed websocket message type=%s keys=%s",
-                message.get("type"),
-                sorted(message.keys()),
-            )
+        message_type = message.get("type")
+        if message_type == "error":
+            self._logger.warning("Kalshi websocket error: %s", message.get("msg"))
             return
-        await self._process_market_update(market)
-        self._logger.info(
-            "Processed websocket update for %s seq=%s",
-            market.ticker,
-            market.raw_sequence,
-        )
+        if message_type not in {"orderbook_snapshot", "orderbook_delta", "ticker"}:
+            return
+
+        payload = message["msg"]
+        ticker = payload["market_ticker"]
+        details = self._catalog_markets.get(ticker)
+        if details is None:
+            self._logger.debug("Ignoring %s for unknown market %s", message_type, ticker)
+            return
+
+        if message_type == "ticker":
+            details = apply_ticker_message(details, payload)
+            self._catalog_markets[ticker] = details
+        elif message_type == "orderbook_snapshot":
+            self._orderbooks[ticker] = OrderBook(payload)
+            # Live books are arriving, so polling is no longer needed.
+            self._using_websocket = True
+
+        orderbook = self._orderbooks.get(ticker)
+        if orderbook is None:
+            # The snapshot of this market's book has not arrived yet.
+            return
+        if message_type == "orderbook_delta":
+            orderbook.apply_delta(payload)
+        await self._process_market_update(market_from_orderbook(orderbook, details, message))
 
     async def _handle_websocket_disconnect(self) -> None:
         self._using_websocket = False
+        # Changes are missed from here on. Each new connection starts with full books.
+        self._orderbooks.clear()
         self._logger.warning("Kalshi websocket disconnected; enabling REST fallback")
         await self.emit_alert(
             "ws_disconnect",
@@ -241,7 +258,9 @@ class IngestionService:
             market = normalize_market(raw_market, source="rest_snapshot")
             await self._repository.upsert_catalog(raw_market, market)
             self._catalog_markets[market.ticker] = market
-            await self._process_market_update(market)
+            # A live book is newer than this response.
+            if market.ticker not in self._orderbooks:
+                await self._process_market_update(market)
 
     async def _sleep_while_running(self, seconds: float) -> None:
         remaining = seconds
@@ -251,203 +270,67 @@ class IngestionService:
             remaining -= interval
 
     async def _process_market_update(self, market: MarketState) -> None:
-        market = self._enrich_with_catalog(market)
-        try:
-            await self._repository.insert_snapshot(market)
-        except Exception as exc:
-            self._logger.warning(
-                "Skipping market snapshot for %s after persistence error: %s",
-                market.ticker,
-                exc,
-                exc_info=True,
-            )
+        if (
+            market.yes_bid is not None
+            and market.yes_ask is not None
+            and market.yes_bid >= market.yes_ask
+        ):
+            # Kalshi matches such orders at once, so the book is only partly updated.
+            self._logger.debug("Skipping crossed quotes for %s", market.ticker)
             return
 
-        await self._cache.set_market_state(market)
         self._last_update_at[market.ticker] = market.timestamp
         self._stale_alerted_tickers.discard(market.ticker)
+        previous = self._latest_markets.get(market.ticker)
+        if previous is not None and _same_quotes(previous, market):
+            return
+
+        self._latest_markets[market.ticker] = market
+        self._unsaved_tickers.add(market.ticker)
+        await self._cache.set_market_state(market)
         await self._notify_market_update(market)
 
-    def _enrich_with_catalog(self, market: MarketState) -> MarketState:
-        catalog_market = self._catalog_markets.get(market.ticker)
-        if catalog_market is None:
-            return market
+    async def _snapshot_loop(self) -> None:
+        while self._running:
+            await self._sleep_while_running(self._settings.snapshot_interval_seconds)
+            await self._save_snapshots()
 
-        return MarketState(
-            ticker=market.ticker,
-            timestamp=market.timestamp,
-            yes_bid=market.yes_bid,
-            yes_ask=market.yes_ask,
-            yes_bid_size=market.yes_bid_size,
-            yes_ask_size=market.yes_ask_size,
-            last_price=(
-                market.last_price
-                if market.last_price is not None
-                else catalog_market.last_price
-            ),
-            volume_24h=(
-                market.volume_24h
-                if market.volume_24h is not None
-                else catalog_market.volume_24h
-            ),
-            open_interest=(
-                market.open_interest
-                if market.open_interest is not None
-                else catalog_market.open_interest
-            ),
-            close_time=(
-                market.close_time
-                if market.close_time is not None
-                else catalog_market.close_time
-            ),
-            status=market.status,
-            source=market.source,
-            raw_sequence=market.raw_sequence,
-            no_bid=market.no_bid if market.no_bid is not None else catalog_market.no_bid,
-            no_ask=market.no_ask if market.no_ask is not None else catalog_market.no_ask,
-            no_bid_size=(
-                market.no_bid_size
-                if market.no_bid_size is not None
-                else catalog_market.no_bid_size
-            ),
-            no_ask_size=(
-                market.no_ask_size
-                if market.no_ask_size is not None
-                else catalog_market.no_ask_size
-            ),
-        )
+    async def _save_snapshots(self) -> None:
+        """
+        Save the latest quotes of every market that changed since the last save.
+        """
+        tickers = sorted(self._unsaved_tickers)
+        self._unsaved_tickers.clear()
+        for ticker in tickers:
+            market = self._latest_markets.get(ticker)
+            if market is None:
+                continue
+            try:
+                await self._repository.insert_snapshot(market)
+            except Exception as exc:
+                self._logger.warning(
+                    "Skipping market snapshot for %s after persistence error: %s",
+                    ticker,
+                    exc,
+                    exc_info=True,
+                )
 
     async def _notify_market_update(self, market: MarketState) -> None:
         if self._on_market_update is not None:
-            self._logger.info("Market update dispatched to runtime: %s", market.ticker)
             await self._on_market_update(market)
-
-    def _store_orderbook_snapshot(self, message: dict[str, Any]) -> None:
-        ticker = self._message_ticker(message)
-        payload = message.get("msg")
-        if ticker is None or not isinstance(payload, dict):
-            return
-        self._orderbooks[ticker] = {
-            "yes": self._parse_orderbook_side(payload.get("yes")),
-            "no": self._parse_orderbook_side(payload.get("no")),
-        }
-
-    def _apply_orderbook_delta(self, message: dict[str, Any]) -> MarketState | None:
-        ticker = self._message_ticker(message)
-        payload = message.get("msg")
-        if ticker is None or not isinstance(payload, dict):
-            return None
-
-        orderbook = self._orderbooks.get(ticker)
-        if orderbook is None:
-            self._logger.info(
-                "Observed orderbook_delta for %s before snapshot; waiting for reconstruction base",
-                ticker,
-            )
-            return None
-
-        side = str(payload.get("side") or "").lower()
-        if side not in {"yes", "no"}:
-            return None
-
-        price = self._parse_int(payload.get("price") or payload.get("price_cents"))
-        delta = self._parse_int(payload.get("delta") or payload.get("delta_quantity"))
-        if price is None or delta is None:
-            return None
-
-        side_book = orderbook[side]
-        updated_quantity = side_book.get(price, 0) + delta
-        if updated_quantity <= 0:
-            side_book.pop(price, None)
-        else:
-            side_book[price] = updated_quantity
-
-        return self._market_from_orderbook(ticker, message)
-
-    def _market_from_orderbook(
-        self,
-        ticker: str,
-        message: dict[str, Any],
-    ) -> MarketState | None:
-        orderbook = self._orderbooks.get(ticker)
-        if orderbook is None:
-            return None
-
-        yes_bid, yes_bid_size = self._best_book_level(orderbook["yes"])
-        no_bid, no_bid_size = self._best_book_level(orderbook["no"])
-        yes_ask = Decimal("1") - no_bid if no_bid is not None else None
-        no_ask = Decimal("1") - yes_bid if yes_bid is not None else None
-
-        return MarketState(
-            ticker=ticker,
-            timestamp=datetime.now(timezone.utc),
-            yes_bid=yes_bid,
-            yes_ask=yes_ask,
-            yes_bid_size=yes_bid_size,
-            yes_ask_size=no_bid_size,
-            last_price=None,
-            volume_24h=None,
-            open_interest=None,
-            close_time=None,
-            status=MarketStatus.OPEN,
-            source="websocket",
-            raw_sequence=self._parse_int(message.get("seq")),
-            no_bid=no_bid,
-            no_ask=no_ask,
-            no_bid_size=no_bid_size,
-            no_ask_size=yes_bid_size,
-        )
-
-    def _message_ticker(self, message: dict[str, Any]) -> str | None:
-        ticker = message.get("market_ticker") or message.get("ticker")
-        payload = message.get("msg")
-        if ticker is None and isinstance(payload, dict):
-            ticker = payload.get("market_ticker") or payload.get("ticker")
-        return str(ticker) if ticker is not None else None
-
-    def _parse_orderbook_side(self, levels: Any) -> dict[int, int]:
-        if not isinstance(levels, list):
-            return {}
-
-        book: dict[int, int] = {}
-        for level in levels:
-            parsed = self._parse_book_level(level)
-            if parsed is None:
-                continue
-            price, quantity = parsed
-            if quantity > 0:
-                book[price] = quantity
-        return book
-
-    def _parse_book_level(self, level: Any) -> tuple[int, int] | None:
-        if isinstance(level, dict):
-            price = level.get("price") or level.get("price_cents")
-            quantity = level.get("quantity") or level.get("qty") or level.get("size")
-        elif isinstance(level, (list, tuple)) and len(level) >= 2:
-            price = level[0]
-            quantity = level[1]
-        else:
-            return None
-
-        parsed_price = self._parse_int(price)
-        parsed_quantity = self._parse_int(quantity)
-        if parsed_price is None or parsed_quantity is None:
-            return None
-        return parsed_price, parsed_quantity
-
-    def _best_book_level(self, book: dict[int, int]) -> tuple[Decimal | None, int | None]:
-        if not book:
-            return None, None
-        price = max(book)
-        return Decimal(price) / Decimal("100"), book[price]
-
-    def _parse_int(self, value: Any) -> int | None:
-        if value is None or value == "":
-            return None
-        return int(Decimal(str(value)))
 
 
 IngestionRuntime = IngestionService
+
+
+def _same_quotes(previous: MarketState, market: MarketState) -> bool:
+    """Whether two states only differ in when and how they were received."""
+    return previous == replace(
+        market,
+        timestamp=previous.timestamp,
+        source=previous.source,
+        raw_sequence=previous.raw_sequence,
+    )
 
 
 async def build_runtime(
