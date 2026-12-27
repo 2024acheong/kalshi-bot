@@ -3,7 +3,12 @@ from __future__ import annotations
 import pytest
 import httpx
 
-from worker.ticker_discovery import TickerDiscoveryConfig, discover_live_tickers
+from core.weather_markets import WEATHER_SERIES_TICKERS
+from worker.ticker_discovery import (
+    MICROSTRUCTURE_SERIES_TICKERS,
+    TickerDiscoveryConfig,
+    discover_live_tickers,
+)
 
 
 @pytest.fixture
@@ -216,3 +221,21 @@ async def test_discover_live_tickers_skips_rate_limited_series() -> None:
     )
 
     assert tickers == ["KXHIGHNY-26JAN-T1"]
+
+
+@pytest.mark.anyio
+async def test_weather_strategy_searches_every_weather_series() -> None:
+    client = StubClient()
+
+    await discover_live_tickers(
+        client,
+        TickerDiscoveryConfig(strategy_name="calibration_mispricing_weather"),
+    )
+
+    assert [call["series_ticker"] for call in client.calls] == list(WEATHER_SERIES_TICKERS)
+
+
+def test_microstructure_weather_series_exist() -> None:
+    weather = {ticker for ticker in MICROSTRUCTURE_SERIES_TICKERS if ticker.startswith("KXHIGH")}
+
+    assert weather and weather <= set(WEATHER_SERIES_TICKERS)
