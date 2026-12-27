@@ -21,9 +21,13 @@ from worker.execution_repository import (
 from worker.kalshi.client import KalshiRestClient
 from worker.orchestrator import ManagedRuntime, MultiStrategyOrchestrator
 from worker.runtime import TradingRuntime
-from worker.service import build_runtime
+from worker.service import IngestionService, build_runtime
 from worker.strategy_factory import build_strategy_runtime_spec
-from worker.ticker_discovery import TickerDiscoveryConfig, discover_live_tickers
+from worker.ticker_discovery import (
+    TickerDiscoveryConfig,
+    discover_live_tickers,
+    refresh_live_tickers,
+)
 
 
 load_dotenv()
@@ -51,6 +55,51 @@ async def discover_worker_tickers(settings: WorkerSettings, strategy_name: str) 
             base_url=settings.kalshi_base_url,
         )
         return await discover_live_tickers(client, _ticker_discovery_config(strategy_name))
+
+
+async def refresh_watched_tickers(
+    client: KalshiRestClient,
+    orchestrator: MultiStrategyOrchestrator,
+    ingestion: IngestionService,
+) -> None:
+    tickers_by_run: dict[str, list[str]] = {}
+    for managed in orchestrator.runtimes:
+        runtime = managed.runtime
+        try:
+            tickers = await refresh_live_tickers(
+                client,
+                _ticker_discovery_config(managed.name),
+                watched=runtime.tickers,
+                held=runtime.held_tickers,
+            )
+        except Exception:
+            logger.exception("Failed to refresh tickers for strategy=%s", managed.name)
+            tickers = []
+        if not tickers:
+            logger.warning("Keeping current tickers for strategy=%s", managed.name)
+            tickers = runtime.tickers
+        tickers_by_run[managed.run_id] = tickers
+
+    await ingestion.update_tickers(
+        sorted({ticker for tickers in tickers_by_run.values() for ticker in tickers})
+    )
+    orchestrator.set_tickers(tickers_by_run)
+
+
+async def _ticker_refresh_loop(
+    settings: WorkerSettings,
+    orchestrator: MultiStrategyOrchestrator,
+    ingestion: IngestionService,
+) -> None:
+    interval_seconds = int(os.getenv("TICKER_REFRESH_INTERVAL_SECONDS", "300"))
+    async with httpx.AsyncClient(timeout=10.0) as http_client:
+        client = KalshiRestClient(http_client=http_client, base_url=settings.kalshi_base_url)
+        while True:
+            await asyncio.sleep(interval_seconds)
+            try:
+                await refresh_watched_tickers(client, orchestrator, ingestion)
+            except Exception:
+                logger.exception("Failed to refresh watched tickers")
 
 
 async def _heartbeat_loop(orchestrator: MultiStrategyOrchestrator) -> None:
@@ -162,6 +211,7 @@ async def main() -> None:
         await asyncio.gather(
             ingestion.run(),
             _heartbeat_loop(orchestrator),
+            _ticker_refresh_loop(settings, orchestrator, ingestion),
             *(listener.listen() for listener in listeners),
         )
     except KeyboardInterrupt:
