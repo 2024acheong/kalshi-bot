@@ -77,6 +77,31 @@ type PaperAccountRow = {
   status: string | null
 }
 
+type SettlementRow = {
+  run_id: string | null
+  created_at: string
+  metadata_json: { pnl?: string; fees?: string } | null
+  strategy_runs?: RunRelation | RunRelation[] | null
+}
+
+type RunRow = {
+  label: string
+  configId: string | null
+  mode: string
+  fills: number
+  fees: number
+  lockedArbFees: number
+  lockedArbPnl: number
+  notional: number
+  latest: string | null
+  openMarkPnl: number
+  realizedFees: number
+  realizedPnl: number
+  signals: number
+  edgeTotal: number
+  probabilityTotal: number
+}
+
 type RealizedLot = {
   qty: number
   cost: number
@@ -101,6 +126,26 @@ function runLabel(run: RunRelation | null, fallbackRunId: string | null) {
   const name = config?.name ?? 'unknown'
   const version = config?.version ?? '-'
   return `${name} v${version} / ${(run?.id ?? fallbackRunId ?? '').slice(0, 8)}`
+}
+
+function newRunRow(run: RunRelation | null, runId: string): RunRow {
+  return {
+    label: runLabel(run, runId),
+    configId: run?.config_id ?? null,
+    mode: run?.mode ?? 'paper',
+    fills: 0,
+    fees: 0,
+    lockedArbFees: 0,
+    lockedArbPnl: 0,
+    notional: 0,
+    latest: null,
+    openMarkPnl: 0,
+    realizedFees: 0,
+    realizedPnl: 0,
+    signals: 0,
+    edgeTotal: 0,
+    probabilityTotal: 0,
+  }
 }
 
 function fillNotional(fill: FillRow) {
@@ -308,6 +353,7 @@ export default async function PerformancePage() {
     positionsResponse,
     signalsResponse,
     accountsResponse,
+    settlementsResponse,
   ] = await Promise.all([
     fetchAllRows<FillWithOrder>(
       (from, to) => supabase
@@ -380,13 +426,38 @@ export default async function PerformancePage() {
         .eq('status', 'active')
         .range(from, to),
     ),
+    fetchAllRows<SettlementRow>(
+      (from, to) => supabase
+        .from('paper_ledger_entries')
+        .select(`
+          run_id,
+          created_at,
+          metadata_json,
+          strategy_runs (
+            id,
+            config_id,
+            mode,
+            strategy_configs (
+              name,
+              version
+            )
+          )
+        `)
+        .eq('entry_type', 'realized_credit')
+        .eq('metadata_json->>reason', 'market_settlement')
+        .order('created_at', { ascending: false })
+        .range(from, to),
+      500,
+      MAX_PERFORMANCE_FILLS,
+    ),
   ])
 
   const firstError =
     fillsResponse.error ??
     positionsResponse.error ??
     signalsResponse.error ??
-    accountsResponse.error
+    accountsResponse.error ??
+    settlementsResponse.error
   if (firstError) {
     return <div className="card red">Error loading performance: {firstError.message}</div>
   }
@@ -400,26 +471,7 @@ export default async function PerformancePage() {
       .filter((account) => account.config_id)
       .map((account) => [account.config_id as string, account]),
   )
-  const byRun = new Map<
-    string,
-    {
-      label: string
-      configId: string | null
-      mode: string
-      fills: number
-      fees: number
-      lockedArbFees: number
-      lockedArbPnl: number
-      notional: number
-      latest: string | null
-      openMarkPnl: number
-      realizedFees: number
-      realizedPnl: number
-      signals: number
-      edgeTotal: number
-      probabilityTotal: number
-    }
-  >()
+  const byRun = new Map<string, RunRow>()
   const arbPairs = new Map<
     string,
     {
@@ -438,25 +490,7 @@ export default async function PerformancePage() {
     const order = parentOrder(fill)
     const run = firstRelation(order?.strategy_runs)
     const runId = order?.run_id ?? run?.id ?? 'unknown'
-    const row =
-      byRun.get(runId) ??
-      {
-        label: runLabel(run, order?.run_id ?? runId),
-        configId: run?.config_id ?? null,
-        mode: run?.mode ?? 'paper',
-        fills: 0,
-        fees: 0,
-        lockedArbFees: 0,
-        lockedArbPnl: 0,
-        notional: 0,
-        latest: null,
-        openMarkPnl: 0,
-        realizedFees: 0,
-        realizedPnl: 0,
-        signals: 0,
-        edgeTotal: 0,
-        probabilityTotal: 0,
-      }
+    const row = byRun.get(runId) ?? newRunRow(run, runId)
     row.fills += 1
     row.fees += Number(fill.fee ?? 0)
     row.notional += fillNotional(fill)
@@ -528,25 +562,7 @@ export default async function PerformancePage() {
       continue
     }
     const run = firstRelation(signal.strategy_runs)
-    const row =
-      byRun.get(signal.run_id) ??
-      {
-        label: runLabel(run, signal.run_id),
-        configId: run?.config_id ?? null,
-        mode: run?.mode ?? 'paper',
-        fills: 0,
-        fees: 0,
-        lockedArbFees: 0,
-        lockedArbPnl: 0,
-        notional: 0,
-        latest: null,
-        openMarkPnl: 0,
-        realizedFees: 0,
-        realizedPnl: 0,
-        signals: 0,
-        edgeTotal: 0,
-        probabilityTotal: 0,
-      }
+    const row = byRun.get(signal.run_id) ?? newRunRow(run, signal.run_id)
     row.signals += 1
     row.edgeTotal += Number(signal.edge ?? 0)
     row.probabilityTotal += Number(signal.prob_estimate ?? 0)
@@ -562,6 +578,23 @@ export default async function PerformancePage() {
     }
   }
 
+  const settlementEvents: PerformanceFillEvent[] = []
+  for (const settlement of settlementsResponse.data) {
+    const runId = settlement.run_id ?? 'unknown'
+    const pnl = Number(settlement.metadata_json?.pnl ?? 0)
+    const row =
+      byRun.get(runId) ?? newRunRow(firstRelation(settlement.strategy_runs), runId)
+    row.realizedPnl += pnl
+    row.realizedFees += Number(settlement.metadata_json?.fees ?? 0)
+    byRun.set(runId, row)
+    settlementEvents.push({
+      runId,
+      label: row.label,
+      timestamp: settlement.created_at,
+      signedValue: pnl,
+    })
+  }
+
   const rows = [...byRun.entries()]
     .map(([runId, row]) => {
       const account = row.configId ? accountByConfigId.get(row.configId) ?? null : null
@@ -569,7 +602,7 @@ export default async function PerformancePage() {
       const cashBalance = Number(account?.cash_balance ?? 0)
       const reservedCash = Number(account?.reserved_cash ?? 0)
       const paperPnl = account
-        ? cashBalance + reservedCash - startingCash
+        ? cashBalance - startingCash
         : row.openMarkPnl +
           row.lockedArbPnl +
           row.realizedPnl -
@@ -590,15 +623,24 @@ export default async function PerformancePage() {
     })
     .sort((a, b) => b.paperPnl - a.paperPnl)
 
-  const totalPaperPnl = rows.reduce((total, row) => total + row.paperPnl, 0)
+  // A strategy keeps one account across worker restarts, so count each account once.
+  const accountRows = rows.filter(
+    (row, index) =>
+      !row.account || rows.findIndex((other) => other.account === row.account) === index,
+  )
+  const totalPaperPnl = accountRows.reduce((total, row) => total + row.paperPnl, 0)
   const totalFees = rows.reduce((total, row) => total + row.fees, 0)
   const totalFills = rows.reduce((total, row) => total + row.fills, 0)
-  const totalBuyingPower = rows.reduce((total, row) => total + row.buyingPower, 0)
+  const totalBuyingPower = accountRows.reduce((total, row) => total + row.buyingPower, 0)
   const avgFillRate =
     rows.length === 0
       ? null
       : rows.reduce((total, row) => total + Number(row.fillRate ?? 0), 0) / rows.length
-  const fillEvents = [...buildSpreadArbEvents(fills), ...realized.events].sort(
+  const fillEvents = [
+    ...buildSpreadArbEvents(fills),
+    ...realized.events,
+    ...settlementEvents,
+  ].sort(
     (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
   )
 

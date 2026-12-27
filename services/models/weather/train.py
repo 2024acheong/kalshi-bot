@@ -25,6 +25,12 @@ from services.models.weather.estimator import (
 LOGGER = logging.getLogger(__name__)
 MODEL_NAME = "weather_bracket_model"
 MIN_REAL_TRAINING_ROWS = 10
+
+
+class InsufficientTrainingData(RuntimeError):
+    """Raised while there are too few stored forecasts with a known outcome to train on."""
+
+
 SYNTHETIC_WARNING = (
     "WARNING: training weather_bracket_model on SYNTHETIC placeholder data. "
     "This model is NOT suitable for real trading and must be retrained on "
@@ -238,6 +244,18 @@ def _load_real_training_rows() -> tuple[np.ndarray, np.ndarray] | None:
     return np.array(x_rows, dtype=float), np.array(y_rows, dtype=int)
 
 
+def _latest_forecast_issued_at() -> str | None:
+    rows = (
+        get_supabase_client()
+        .table("weather_ensemble_snapshots")
+        .select("forecast_issued_at")
+        .order("forecast_issued_at", desc=True)
+        .limit(1)
+        .execute()
+    ).data
+    return str(rows[0]["forecast_issued_at"]) if rows else None
+
+
 def _load_snapshot_features() -> list[dict[str, float]]:
     response = (
         get_supabase_client()
@@ -319,8 +337,9 @@ def train_weather_model() -> dict[str, Any]:
     """
     Train and register a LightGBM weather bracket model.
 
-    If actual_temperature_outcomes contains enough resolved labels, train on
-    those. Otherwise fall back to synthetic labels with a prominent warning.
+    Raises InsufficientTrainingData until enough forecasts have settled markets.
+    ALLOW_SYNTHETIC_MODEL_TRAINING falls back to made-up labels instead, which is
+    only for development.
     """
     try:
         from lightgbm import LGBMClassifier
@@ -331,32 +350,35 @@ def train_weather_model() -> dict[str, Any]:
             "lightgbm and scikit-learn are required to train weather models"
         ) from exc
 
-    try:
-        base_features = _load_snapshot_features()
-    except Exception as exc:
-        LOGGER.warning(
-            "Could not load weather_ensemble_snapshots; using synthetic base data: %s",
-            exc,
-        )
-        base_features = []
-
+    allow_synthetic = os.getenv("ALLOW_SYNTHETIC_MODEL_TRAINING", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     real_training_rows = None
     try:
         real_training_rows = _load_real_training_rows()
     except Exception as exc:
+        # A failed query must not look like a database that is still filling up.
+        if not allow_synthetic:
+            raise
         LOGGER.warning("Could not build real outcome training rows: %s", exc)
 
     synthetic_placeholder = real_training_rows is None
     if real_training_rows is None:
-        if os.getenv("ALLOW_SYNTHETIC_MODEL_TRAINING", "false").lower() not in {
-            "1",
-            "true",
-            "yes",
-        }:
-            raise RuntimeError(
-                "Refusing to register a weather model without resolved outcomes. "
-                "Set ALLOW_SYNTHETIC_MODEL_TRAINING=true only for development."
+        if not allow_synthetic:
+            raise InsufficientTrainingData(
+                "Not enough stored forecasts have a settled market yet. "
+                f"Latest stored forecast: {_latest_forecast_issued_at() or 'none'}."
             )
+        try:
+            base_features = _load_snapshot_features()
+        except Exception as exc:
+            LOGGER.warning(
+                "Could not load weather_ensemble_snapshots; using synthetic base data: %s",
+                exc,
+            )
+            base_features = []
         x_values, y_values = _synthetic_training_rows(base_features)
     else:
         x_values, y_values = real_training_rows

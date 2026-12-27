@@ -198,7 +198,7 @@ export default async function StrategiesPage() {
     const cashBalance = Number(account?.cash_balance ?? 0)
     const reservedCash = Number(account?.reserved_cash ?? 0)
     const buyingPower = Math.max(cashBalance - reservedCash, 0)
-    const paperPnl = account ? cashBalance + reservedCash - startingCash : null
+    const paperPnl = account ? cashBalance - startingCash : null
     return {
       config,
       latestRun,

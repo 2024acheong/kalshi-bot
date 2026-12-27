@@ -20,16 +20,20 @@ class KalshiRestClient:
         self._base_url = base_url.rstrip("/")
         self._logger = logging.getLogger(__name__)
 
-    async def get_markets(self, tickers: list[str]) -> list[dict[str, Any]]:
+    async def get_markets(
+        self,
+        tickers: list[str],
+        status: str | None = "open",
+    ) -> list[dict[str, Any]]:
+        """Fetch markets by ticker. Pass status=None for markets in any state."""
         if not tickers:
             return []
+        params: dict[str, Any] = {"limit": len(tickers), "tickers": ",".join(tickers)}
+        if status is not None:
+            params["status"] = status
         response = await self._get_with_rate_limit_retry(
             f"{self._base_url}/markets",
-            params={
-                "limit": len(tickers),
-                "status": "open",
-                "tickers": ",".join(tickers),
-            },
+            params=params,
         )
         try:
             response.raise_for_status()
