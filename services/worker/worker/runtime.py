@@ -25,6 +25,7 @@ from worker.execution_repository import (
     estimate_order_cash,
     get_or_create_paper_account,
     load_open_positions,
+    load_paper_ledger_since_reset,
     persist_fill,
     persist_open_position,
     persist_order,
@@ -34,11 +35,13 @@ from worker.execution_repository import (
     reserve_paper_order_cash,
     reset_paper_account,
     resting_order_metadata,
+    settle_paper_market,
     update_order_metadata,
     update_order_status,
     update_resting_order_state,
 )
 from worker.monitoring import emit_alert
+from worker.paper_holdings import PaperHoldings
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +85,8 @@ class TradingRuntime:
             else None
         )
 
+        self._paper_holdings = PaperHoldings()
+
         self._portfolio_value_usd = 1000.0
         self._current_exposure_usd = 0.0
         self._daily_realized_pnl_usd = 0.0
@@ -110,6 +115,74 @@ class TradingRuntime:
         return {position.ticker for position in self._open_positions.values()} | {
             order.intent.ticker for order in self._resting_orders.get_open_orders()
         }
+
+    @property
+    def unsettled_tickers(self) -> set[str]:
+        """Markets where the paper account still owns contracts or has open orders."""
+        if self._paper_account is None:
+            return set()
+        return self._paper_holdings.unsettled_tickers | self.held_tickers
+
+    def restore_paper_holdings(self) -> None:
+        if self._paper_account is not None:
+            self._paper_holdings = PaperHoldings.from_ledger(
+                load_paper_ledger_since_reset(str(self._paper_account["id"]))
+            )
+
+    def _record_paper_holding(self, intent: OrderIntent, fill_result: FillResult) -> None:
+        self._paper_holdings.record_fill(
+            intent.ticker,
+            intent.side,
+            fill_result.fill_qty,
+            fill_result.fill_price * fill_result.fill_qty,
+            fill_result.fee,
+        )
+
+    def settle_market(self, ticker: str, yes_value: Decimal) -> None:
+        """
+        Pay out a market that Kalshi has settled and clear what is left open in it.
+        """
+        if self._paper_account is None:
+            return
+        self._cancel_resting_orders(ticker)
+        if ticker in self._paper_holdings.unsettled_tickers:
+            settlement = self._paper_holdings.settle(ticker, yes_value)
+            settle_paper_market(
+                account=self._paper_account,
+                run_id=self.run_id,
+                ticker=ticker,
+                yes_value=yes_value,
+                settlement=settlement,
+            )
+            self._paper_holdings.remove(ticker)
+            logger.info(
+                "Settled ticker=%s yes_value=%s yes_qty=%s no_qty=%s payout=%s pnl=%s",
+                ticker,
+                yes_value,
+                settlement.yes_qty,
+                settlement.no_qty,
+                settlement.payout,
+                round(settlement.pnl, 4),
+            )
+        self._refresh_paper_portfolio_state()
+        position = self._get_position(ticker)
+        if position is not None:
+            self._close_position(ticker, position)
+
+    def _cancel_resting_orders(self, ticker: str) -> None:
+        for open_order in self._resting_orders.get_open_orders(ticker):
+            order = self._resting_orders.cancel_order(open_order.order_id)
+            if order is None:
+                continue
+            update_resting_order_state(order)
+            release_paper_order_cash(
+                account=self._paper_account,
+                run_id=self.run_id,
+                order_id=order.order_id,
+                intent=order.intent,
+                qty=order.remaining_qty,
+                reason="market_settled",
+            )
 
     def set_tickers(self, tickers: list[str]) -> None:
         self.tickers = tickers
@@ -516,6 +589,7 @@ class TradingRuntime:
                     qty=locked_qty,
                     reason="spread_capture_hedged_pair",
                 )
+                self._paper_holdings.record_redeemed_pairs(pair.yes_intent.ticker, locked_qty)
                 self._refresh_paper_portfolio_state()
             logger.info(
                 "Immediate spread capture pair %s processed: yes_fill=%s no_fill=%s",
@@ -563,6 +637,7 @@ class TradingRuntime:
             run_id=self.run_id,
             reason="runtime_command",
         )
+        self._paper_holdings.clear()
         self._refresh_paper_portfolio_state()
 
     def _submit_resting_order_if_allowed(
@@ -702,6 +777,7 @@ class TradingRuntime:
                         fill_result=fill_result,
                         release_reserved_qty=fill_result.fill_qty,
                     )
+                    self._record_paper_holding(order.intent, fill_result)
                     if order.intent.is_closing_order:
                         credit_paper_realized_value(
                             account=self._paper_account,
@@ -712,6 +788,9 @@ class TradingRuntime:
                             side=order.intent.side,
                             qty=fill_result.fill_qty,
                             reason="closing_order",
+                        )
+                        self._paper_holdings.record_redeemed_pairs(
+                            order.intent.ticker, fill_result.fill_qty
                         )
                     self._refresh_paper_portfolio_state()
                 else:
@@ -835,6 +914,7 @@ class TradingRuntime:
                     intent=intent,
                     fill_result=fill_result,
                 )
+                self._record_paper_holding(intent, fill_result)
                 if intent.is_closing_order:
                     credit_paper_realized_value(
                         account=self._paper_account,
@@ -845,6 +925,9 @@ class TradingRuntime:
                         side=intent.side,
                         qty=fill_result.fill_qty,
                         reason="closing_order",
+                    )
+                    self._paper_holdings.record_redeemed_pairs(
+                        intent.ticker, fill_result.fill_qty
                     )
                 self._refresh_paper_portfolio_state()
             else:

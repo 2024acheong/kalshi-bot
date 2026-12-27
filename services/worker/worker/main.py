@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import httpx
 from dotenv import load_dotenv
@@ -37,6 +38,8 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
+# Keeps the ticker list in the request URL to a reasonable length.
+SETTLEMENT_BATCH_SIZE = 50
 
 
 def _ticker_discovery_config(strategy_name: str) -> TickerDiscoveryConfig:
@@ -86,6 +89,37 @@ async def refresh_watched_tickers(
     orchestrator.set_tickers(tickers_by_run)
 
 
+async def settle_closed_markets(
+    client: KalshiRestClient,
+    orchestrator: MultiStrategyOrchestrator,
+) -> None:
+    """
+    Pay out paper contracts in markets that Kalshi has settled since the last check.
+    """
+    tickers = sorted(
+        {
+            ticker
+            for managed in orchestrator.runtimes
+            for ticker in managed.runtime.unsettled_tickers
+        }
+    )
+    for start in range(0, len(tickers), SETTLEMENT_BATCH_SIZE):
+        batch = tickers[start : start + SETTLEMENT_BATCH_SIZE]
+        for market in await client.get_markets(batch, status=None):
+            yes_value = market.get("settlement_value_dollars")
+            # Results can still be disputed until a market is finalized.
+            if market.get("status") != "finalized" or yes_value in (None, ""):
+                continue
+            ticker = str(market["ticker"])
+            for managed in orchestrator.runtimes:
+                if ticker not in managed.runtime.unsettled_tickers:
+                    continue
+                try:
+                    managed.runtime.settle_market(ticker, Decimal(str(yes_value)))
+                except Exception:
+                    logger.exception("Failed to settle %s for strategy=%s", ticker, managed.name)
+
+
 async def _ticker_refresh_loop(
     settings: WorkerSettings,
     orchestrator: MultiStrategyOrchestrator,
@@ -96,6 +130,10 @@ async def _ticker_refresh_loop(
         client = KalshiRestClient(http_client=http_client, base_url=settings.kalshi_base_url)
         while True:
             await asyncio.sleep(interval_seconds)
+            try:
+                await settle_closed_markets(client, orchestrator)
+            except Exception:
+                logger.exception("Failed to settle closed markets")
             try:
                 await refresh_watched_tickers(client, orchestrator, ingestion)
             except Exception:
@@ -169,6 +207,7 @@ async def _build_managed_runtime(
     runtime.restore_resting_orders(restored_orders)
     restored_positions = load_open_positions(run_id)
     runtime.restore_positions(restored_positions)
+    runtime.restore_paper_holdings()
     logger.info(
         "Prepared strategy=%s config=%s run_id=%s tickers=%s restored_orders=%d restored_positions=%d",
         spec.name,

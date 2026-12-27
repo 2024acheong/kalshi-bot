@@ -35,6 +35,8 @@ Create one Railway service per config file:
 
 Railway cron schedules are UTC. Cron services should finish and exit; the worker is the only long-running market stream.
 
+On a new database, Weather Daily logs `No weather model trained today` until Weather Forecasts has stored forecasts for days whose markets have since settled, usually two to three days.
+
 For each Railway service, point config-as-code at the matching file path, for example `/railway/worker.toml`. In a monorepo, Railway's root directory and config-file path are separate settings.
 
 The root `nixpacks.toml` forces Railway's Nixpacks builder to include Python even though the monorepo also has Node workspace files.
@@ -79,7 +81,7 @@ Set these on Railway services that need them:
 - `OPERATOR_PASSWORD`
 - `CORS_ALLOWED_ORIGINS=https://your-vercel-app.vercel.app`
 - `WEATHER_OUTCOME_CITIES=NYC`
-- `TICKER_REFRESH_INTERVAL_SECONDS=300` (optional): how often the worker replaces markets that have closed
+- `TICKER_REFRESH_INTERVAL_SECONDS=300` (optional): how often the worker replaces markets that have closed and settles paper positions in them
 
 Keep live trading disabled until paper performance and kill-switch/risk checks are proven.
 

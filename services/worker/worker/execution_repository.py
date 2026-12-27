@@ -9,6 +9,7 @@ from core.execution.fees import compute_kalshi_fee
 from core.execution.resting_orders import RestingOrder
 from core.risk.engine import OrderIntent
 from core.schemas.market import OrderIntentStatus
+from worker.paper_holdings import SETTLEMENT_REASON, Settlement
 
 
 def _get_supabase() -> Any:
@@ -19,6 +20,7 @@ def _get_supabase() -> Any:
 
 _ENSURED_CATALOG_TICKERS: set[str] = set()
 DEFAULT_PAPER_STARTING_CASH = Decimal("10000")
+LEDGER_PAGE_SIZE = 1000
 PAPER_BUYING_POWER_BLOCK = "insufficient_paper_buying_power"
 
 
@@ -485,6 +487,84 @@ def credit_paper_realized_value(
         metadata={"reason": reason, "qty": qty},
     )
     account["cash_balance"] = str(cash_balance)
+
+
+def settle_paper_market(
+    *,
+    account: dict[str, Any],
+    run_id: str,
+    ticker: str,
+    yes_value: Decimal,
+    settlement: Settlement,
+) -> None:
+    """
+    Pay out a settled market.
+
+    Losing markets get a zero entry, because the entry is what marks a market as settled.
+    """
+    account_id = str(account["id"])
+    cash_balance = _as_decimal(account.get("cash_balance")) + settlement.payout
+    reserved_cash = _as_decimal(account.get("reserved_cash"))
+    update_paper_account_balances(
+        account_id,
+        cash_balance=cash_balance,
+        reserved_cash=reserved_cash,
+    )
+    insert_paper_ledger_entry(
+        account_id=account_id,
+        run_id=run_id,
+        ticker=ticker,
+        entry_type="realized_credit",
+        amount=settlement.payout,
+        cash_balance_after=cash_balance,
+        reserved_cash_after=reserved_cash,
+        metadata={
+            "reason": SETTLEMENT_REASON,
+            "yes_value": str(yes_value),
+            "yes_qty": settlement.yes_qty,
+            "no_qty": settlement.no_qty,
+            "pnl": str(round(settlement.pnl, 4)),
+            "fees": str(round(settlement.fees, 4)),
+        },
+    )
+    account["cash_balance"] = str(cash_balance)
+
+
+def load_paper_ledger_since_reset(account_id: str) -> list[dict[str, Any]]:
+    """
+    Load the fills and credits that make up an account's current holdings, oldest first.
+    """
+    resets = (
+        _get_supabase()
+        .table("paper_ledger_entries")
+        .select("created_at")
+        .eq("account_id", account_id)
+        .eq("entry_type", "adjustment")
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    ).data
+
+    rows: list[dict[str, Any]] = []
+    while True:
+        query = (
+            _get_supabase()
+            .table("paper_ledger_entries")
+            .select("ticker,side,entry_type,amount,metadata_json")
+            .eq("account_id", account_id)
+            .in_("entry_type", ["fill_debit", "fill_fee", "realized_credit"])
+        )
+        if resets:
+            query = query.gt("created_at", resets[0]["created_at"])
+        page = (
+            query.order("created_at")
+            .order("id")
+            .range(len(rows), len(rows) + LEDGER_PAGE_SIZE - 1)
+            .execute()
+        ).data or []
+        rows.extend(page)
+        if len(page) < LEDGER_PAGE_SIZE:
+            return rows
 
 
 def persist_order(
