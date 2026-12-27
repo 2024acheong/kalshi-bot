@@ -21,7 +21,7 @@ LOGGER = logging.getLogger(__name__)
 # whether YES means above or below the threshold, so estimate() resolves that
 # direction from market_catalog.title and returns None if the title is missing.
 _WEATHER_TICKER_RE = re.compile(
-    r"^(?P<series>KX(?P<kind>HIGH|LOWT?)(?P<city>[A-Z]+))-"
+    r"^(?P<series>KX(?P<kind>HIGHT?|LOWT?)(?P<city>[A-Z]+))-"
     r"(?P<date>\d{2}[A-Z]{3}\d{2})-"
     r"(?P<bracket_type>[BTL])(?P<strike>-?\d+(?:\.\d+)?)$",
     re.IGNORECASE,
@@ -52,11 +52,33 @@ CITY_COORDINATES = {
     "DAL": (32.899, -97.040),
     "HOU": (29.646, -95.279),
     "LA": (33.938, -118.389),
+    "LAX": (33.938, -118.389),
 }
 
 
 def fahrenheit_to_celsius(value: float) -> float:
     return (value - 32.0) * 5.0 / 9.0
+
+
+def exceedance_thresholds_f(
+    strike_type: str,
+    threshold_f: float,
+    lower_f: float | None = None,
+    upper_f: float | None = None,
+) -> list[float]:
+    """
+    Express a market as "temperature above X" questions, which is what the model answers.
+
+    Kalshi settles on whole degrees, so each X sits half a degree between them.
+    A bracket needs two: P(YES) is P(above the first) minus P(above the second).
+    """
+    if strike_type == "greater":
+        return [threshold_f + 0.5]
+    if strike_type == "less":
+        return [threshold_f - 0.5]
+    if strike_type == "between" and lower_f is not None and upper_f is not None:
+        return [lower_f - 0.5, upper_f + 0.5]
+    raise ValueError(f"Unsupported weather strike type: {strike_type}")
 
 
 def compute_ensemble_features(temperatures: list[float]) -> dict[str, float] | None:
@@ -137,7 +159,7 @@ class WeatherEnsembleEstimator(ProbabilityEstimator):
 
         return {
             "series": match.group("series").upper(),
-            "kind": match.group("kind").upper(),
+            "kind": match.group("kind").upper().removesuffix("T"),
             "city_code": city_code,
             "location_lat": coordinates[0],
             "location_lon": coordinates[1],
@@ -295,38 +317,28 @@ class WeatherEnsembleEstimator(ProbabilityEstimator):
                     )
                     return None
 
+            thresholds = exceedance_thresholds_f(
+                strike_type,
+                float(parsed["threshold_f"]),
+                parsed["lower_f"],
+                parsed["upper_f"],
+            )
+            probabilities = [
+                self._predict_greater_than(stats, hours_to_target, threshold)
+                for threshold in thresholds
+            ]
+            if any(value is None for value in probabilities):
+                LOGGER.info(
+                    "weather_estimator_skip ticker=%s reason=probability_none",
+                    market.ticker,
+                )
+                return None
             if strike_type == "between":
-                lower_probability = self._predict_greater_than(
-                    stats,
-                    hours_to_target,
-                    float(parsed["lower_f"]) - 0.5,
-                )
-                upper_probability = self._predict_greater_than(
-                    stats,
-                    hours_to_target,
-                    float(parsed["upper_f"]) + 0.5,
-                )
-                if lower_probability is None or upper_probability is None:
-                    LOGGER.info(
-                        "weather_estimator_skip ticker=%s reason=between_probability_none",
-                        market.ticker,
-                    )
-                    return None
-                probability = lower_probability - upper_probability
+                probability = probabilities[0] - probabilities[1]
+            elif strike_type == "less":
+                probability = 1.0 - probabilities[0]
             else:
-                probability = self._predict_greater_than(
-                    stats,
-                    hours_to_target,
-                    float(parsed["threshold_f"]),
-                )
-                if probability is None:
-                    LOGGER.info(
-                        "weather_estimator_skip ticker=%s reason=threshold_probability_none",
-                        market.ticker,
-                    )
-                    return None
-                if strike_type == "less":
-                    probability = 1.0 - probability
+                probability = probabilities[0]
 
             return min(max(float(probability), 0.01), 0.99)
         except Exception as exc:

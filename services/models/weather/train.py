@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import sys
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Iterator
 
 import numpy as np
 
@@ -16,9 +15,10 @@ if __package__ in {None, ""}:
 
 from services.models.shared.artifact_store import save_artifact
 from services.models.shared.model_registry import get_supabase_client, register_model
+from services.models.shared.pagination import fetch_all_rows
 from services.models.weather.estimator import (
     CITY_COORDINATES,
-    WeatherEnsembleEstimator,
+    exceedance_thresholds_f,
     fahrenheit_to_celsius,
 )
 
@@ -30,13 +30,11 @@ SYNTHETIC_WARNING = (
     "This model is NOT suitable for real trading and must be retrained on "
     "resolved weather outcomes before production use."
 )
-_TITLE_GREATER_RE = re.compile(r">\s*(?P<threshold>-?\d+(?:\.\d+)?)")
-_TITLE_LESS_RE = re.compile(r"<\s*(?P<threshold>-?\d+(?:\.\d+)?)")
-_TITLE_BETWEEN_RE = re.compile(
-    r"(?P<lower>-?\d+(?:\.\d+)?)\s*-\s*(?P<upper>-?\d+(?:\.\d+)?)\s*°"
-)
+# Limits how much archived forecast data each daily run downloads.
+MAX_ARCHIVE_AGE = timedelta(days=60)
 _CITY_ALIASES = {
     "NYC": "NY",
+    "LAX": "LA",
 }
 
 
@@ -68,174 +66,170 @@ def _parse_date(value: Any) -> date:
     return date.fromisoformat(str(value))
 
 
-def _parse_market_for_training(ticker: str) -> dict[str, Any] | None:
-    parser = WeatherEnsembleEstimator.__new__(WeatherEnsembleEstimator)
-    return parser._parse_ticker(ticker)
-
-
 def _canonical_city_code(city_code: Any) -> str:
     normalized = str(city_code).upper()
     return _CITY_ALIASES.get(normalized, normalized)
 
 
-def _label_from_title(title: str, actual_temp_f: float) -> tuple[int, float] | None:
-    greater = _TITLE_GREATER_RE.search(title)
-    if greater:
-        threshold = float(greater.group("threshold"))
-        return int(actual_temp_f > threshold), threshold
+DailyExtremes = dict[tuple[date, datetime], dict[int, tuple[float, float]]]
 
-    less = _TITLE_LESS_RE.search(title)
-    if less:
-        threshold = float(less.group("threshold"))
-        return int(actual_temp_f < threshold), threshold
 
-    between = _TITLE_BETWEEN_RE.search(title)
-    if between:
-        lower = float(between.group("lower"))
-        upper = float(between.group("upper"))
-        # Use the midpoint threshold representation used by the synthetic
-        # placeholder model while keeping labels from the actual bracket bounds.
-        return int(lower <= actual_temp_f <= upper), (lower + upper) / 2.0
+def _daily_extremes(
+    hourly: Iterable[tuple[datetime, datetime, int, float]],
+) -> DailyExtremes:
+    """
+    Reduce hourly forecasts to each member's daily high and low in degrees C.
 
-    return None
+    Rows are (issued at, target time, member, temperature). The result is keyed
+    by target date and issue time.
+    """
+    extremes: DailyExtremes = defaultdict(dict)
+    for issued_at, target, member, temperature in hourly:
+        members = extremes[(target.date(), issued_at)]
+        high, low = members.get(member, (temperature, temperature))
+        members[member] = (max(high, temperature), min(low, temperature))
+    return extremes
+
+
+def _load_forecasts(
+    client: Any,
+    latitude: float,
+    longitude: float,
+    first_date: date,
+    last_date: date,
+) -> DailyExtremes:
+    """
+    Load one city's forecasts for the given dates, recent and archived.
+
+    The database moves forecasts older than a few days to weather_forecast_archive.
+    """
+    start = datetime.combine(first_date, datetime.min.time(), tzinfo=timezone.utc)
+    end = datetime.combine(last_date, datetime.min.time(), tzinfo=timezone.utc) + timedelta(days=1)
+    archive_start = datetime.now(timezone.utc) - MAX_ARCHIVE_AGE
+
+    recent = fetch_all_rows(
+        lambda: client.table("weather_ensemble_snapshots")
+        .select("forecast_issued_at,target_datetime,ensemble_member,temperature_c")
+        .eq("location_lat", round(latitude, 3))
+        .eq("location_lon", round(longitude, 3))
+        .gte("target_datetime", start.isoformat())
+        .lt("target_datetime", end.isoformat())
+        .order("id")
+    )
+    archived = fetch_all_rows(
+        lambda: client.table("weather_forecast_archive")
+        .select("forecast_issued_at,ensemble_member,first_target_datetime,temperatures_centi_c")
+        .eq("location_lat", round(latitude, 3))
+        .eq("location_lon", round(longitude, 3))
+        .gte("forecast_issued_at", archive_start.isoformat())
+        .lt("forecast_issued_at", end.isoformat())
+        .order("forecast_issued_at")
+        .order("ensemble_member")
+    )
+
+    def hourly() -> Iterator[tuple[datetime, datetime, int, float]]:
+        for row in recent:
+            if row.get("temperature_c") is not None:
+                yield (
+                    _parse_datetime(row["forecast_issued_at"]),
+                    _parse_datetime(row["target_datetime"]),
+                    int(row["ensemble_member"]),
+                    float(row["temperature_c"]),
+                )
+        for row in archived:
+            issued_at = _parse_datetime(row["forecast_issued_at"])
+            first_target = _parse_datetime(row["first_target_datetime"])
+            for hour, centi_c in enumerate(row["temperatures_centi_c"]):
+                target = first_target + timedelta(hours=hour)
+                if centi_c is not None and start <= target < end:
+                    yield issued_at, target, int(row["ensemble_member"]), centi_c / 100.0
+
+    return _daily_extremes(hourly())
 
 
 def _load_real_training_rows() -> tuple[np.ndarray, np.ndarray] | None:
     """
-    Build training rows from weather_ensemble_snapshots and market outcomes.
+    Build training rows from stored forecasts and settled market temperatures.
 
-    Features use forecasts issued strictly before the target date so the model
-    cannot see same-day actual weather when learning a resolved market label.
+    Every label answers "was the temperature above this threshold?", because that
+    is how the estimator reads the model for all three market types. Features use
+    forecasts issued strictly before the target date so the model cannot see
+    same-day actual weather.
     """
     client = get_supabase_client()
-    outcomes_response = (
-        client.table("weather_market_outcomes")
+    outcomes = fetch_all_rows(
+        lambda: client.table("weather_market_outcomes")
         .select(
             "ticker,kind,city_code,target_date,strike_type,threshold_f,"
-            "lower_f,upper_f,yes_resolved"
+            "lower_f,upper_f,actual_value_f"
         )
-        .execute()
+        .order("ticker")
     )
-    outcomes = getattr(outcomes_response, "data", None) or []
     if not outcomes:
         LOGGER.warning("No weather_market_outcomes rows available for real training.")
         return None
 
-    candidate_markets: list[tuple[dict[str, Any], int, float]] = []
+    # Neighbouring brackets share an edge, so thresholds are collected in a set.
+    thresholds: dict[tuple[str, date, str], set[float]] = defaultdict(set)
+    actuals: dict[tuple[str, date, str], float] = {}
     for outcome in outcomes:
-        parsed = _parse_market_for_training(str(outcome.get("ticker") or ""))
-        if parsed is None:
-            continue
-        city_code = _canonical_city_code(outcome.get("city_code", parsed["city_code"]))
-        coordinates = CITY_COORDINATES.get(city_code)
-        if coordinates is None:
-            continue
-        target_date = _parse_date(outcome.get("target_date"))
-        if target_date != parsed["target_date"]:
-            continue
-        parsed["location_lat"], parsed["location_lon"] = coordinates
-        parsed["kind"] = str(outcome.get("kind", parsed["kind"])).upper()
-        candidate_markets.append(
-            (parsed, 1 if outcome.get("yes_resolved") else 0, float(outcome["threshold_f"]))
-        )
-
-    if not candidate_markets:
-        LOGGER.warning("No weather market outcomes could be parsed for real training.")
-        return None
-
-    snapshot_response = (
-        client.table("weather_ensemble_snapshots")
-        .select(
-            "location_lat,location_lon,forecast_issued_at,"
-            "target_datetime,ensemble_member,temperature_c"
-        )
-        .limit(50000)
-        .execute()
-    )
-    snapshots = getattr(snapshot_response, "data", None) or []
-    grouped: dict[tuple[float, float, date, str, int], list[float]] = defaultdict(list)
-    issued_by_group: dict[tuple[float, float, date, str, int], datetime] = {}
-    for row in snapshots:
-        temperature = row.get("temperature_c")
-        if temperature is None:
-            continue
-        target = _parse_datetime(row["target_datetime"])
         key = (
-            round(float(row["location_lat"]), 3),
-            round(float(row["location_lon"]), 3),
-            target.date(),
-            str(row["forecast_issued_at"]),
-            int(row.get("ensemble_member", 0)),
+            _canonical_city_code(outcome["city_code"]),
+            _parse_date(outcome["target_date"]),
+            str(outcome["kind"]).upper(),
         )
-        grouped[key].append(float(temperature))
-        issued_by_group[key] = _parse_datetime(row["forecast_issued_at"])
-
-    by_forecast: dict[tuple[float, float, date, str], list[tuple[int, float, float, datetime]]] = (
-        defaultdict(list)
-    )
-    for (lat, lon, target_date, issued_raw, member), temperatures in grouped.items():
-        if not temperatures:
+        if key[0] not in CITY_COORDINATES:
             continue
-        by_forecast[(lat, lon, target_date, issued_raw)].append(
-            (
-                member,
-                max(temperatures),
-                min(temperatures),
-                issued_by_group[(lat, lon, target_date, issued_raw, member)],
+        lower_f, upper_f = outcome.get("lower_f"), outcome.get("upper_f")
+        thresholds[key].update(
+            exceedance_thresholds_f(
+                str(outcome["strike_type"]),
+                float(outcome["threshold_f"]),
+                float(lower_f) if lower_f is not None else None,
+                float(upper_f) if upper_f is not None else None,
             )
         )
+        actuals[key] = float(outcome["actual_value_f"])
 
     x_rows: list[list[float]] = []
     y_rows: list[int] = []
-    candidate_forecast_matches = 0
-    for parsed, label_value, threshold_f in candidate_markets:
-        target_date = parsed["target_date"]
-        target_start = datetime.combine(target_date, datetime.min.time(), tzinfo=timezone.utc)
-        threshold_c = fahrenheit_to_celsius(threshold_f)
-        for (lat, lon, forecast_date, _issued_raw), member_values in by_forecast.items():
-            if (
-                lat != round(float(parsed["location_lat"]), 3)
-                or lon != round(float(parsed["location_lon"]), 3)
-                or forecast_date != target_date
-            ):
+    for city_code in sorted({city for city, _date, _kind in thresholds}):
+        city_keys = [key for key in thresholds if key[0] == city_code]
+        dates = [target_date for _city, target_date, _kind in city_keys]
+        forecasts = _load_forecasts(
+            client, *CITY_COORDINATES[city_code], min(dates), max(dates)
+        )
+        for (target_date, issued_at), members in sorted(forecasts.items()):
+            target_start = datetime.combine(target_date, datetime.min.time(), tzinfo=timezone.utc)
+            if issued_at >= target_start or len(members) < 2:
                 continue
-            issued_at = min(
-                issued_at for _member, _high_value, _low_value, issued_at in member_values
-            )
-            if issued_at >= target_start:
-                continue
-            candidate_forecast_matches += 1
-            kind = str(parsed["kind"]).upper()
-            daily_values = [
-                high_value if kind == "HIGH" else low_value
-                for _member, high_value, low_value, _issued_at in member_values
-            ]
-            if len(daily_values) < 2:
-                continue
-            stats = _compute_ensemble_features(daily_values)
-            hours_to_target = max(
-                (target_start - issued_at).total_seconds()
-                / 3600.0,
-                0.0,
-            )
-            x_rows.append(
-                [
-                    stats["ensemble_mean"] - threshold_c,
-                    stats["ensemble_std"],
-                    stats["ensemble_min"] - threshold_c,
-                    stats["ensemble_max"] - threshold_c,
-                    hours_to_target,
-                ]
-            )
-            y_rows.append(label_value)
+            hours_to_target = (target_start - issued_at).total_seconds() / 3600.0
+            for kind in ("HIGH", "LOW"):
+                key = (city_code, target_date, kind)
+                if key not in thresholds:
+                    continue
+                stats = _compute_ensemble_features(
+                    [high if kind == "HIGH" else low for high, low in members.values()]
+                )
+                for threshold_f in sorted(thresholds[key]):
+                    threshold_c = fahrenheit_to_celsius(threshold_f)
+                    x_rows.append(
+                        [
+                            stats["ensemble_mean"] - threshold_c,
+                            stats["ensemble_std"],
+                            stats["ensemble_min"] - threshold_c,
+                            stats["ensemble_max"] - threshold_c,
+                            hours_to_target,
+                        ]
+                    )
+                    y_rows.append(int(actuals[key] > threshold_f))
 
     if len(set(y_rows)) < 2 or len(y_rows) < MIN_REAL_TRAINING_ROWS:
         LOGGER.warning(
             "Real outcome training data is present but insufficient "
-            "(candidate_markets=%s, forecast_matches=%s, rows=%s, classes=%s); "
-            "falling back to synthetic placeholder.",
-            len(candidate_markets),
-            candidate_forecast_matches,
+            "(settled_markets=%s, rows=%s, classes=%s). Training needs forecasts "
+            "stored before the day of a market that has since settled.",
+            len(outcomes),
             len(y_rows),
             sorted(set(y_rows)),
         )
