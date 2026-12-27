@@ -214,6 +214,9 @@ class IngestionService:
             self._catalog_markets[ticker] = details
         elif message_type == "orderbook_snapshot":
             self._orderbooks[ticker] = OrderBook(payload)
+            # Always pass on a new book. A newly added market was already polled, but
+            # before any strategy was listening for it.
+            self._latest_markets.pop(ticker, None)
             # Live books are arriving, so polling is no longer needed.
             self._using_websocket = True
 

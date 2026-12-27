@@ -245,6 +245,18 @@ async def test_order_book_deltas_move_the_best_quotes() -> None:
 
 
 @pytest.mark.anyio
+async def test_new_book_is_dispatched_even_if_polling_saw_the_same_quotes() -> None:
+    service, dispatched = await make_feed()
+    await service._reconcile_via_rest([TICKER])
+
+    await service._handle_websocket_message(
+        book_snapshot(yes_dollars_fp=[["0.2000", "10.00"]], no_dollars_fp=[["0.7800", "10.00"]])
+    )
+
+    assert [market.source for market in dispatched] == ["rest_snapshot", "websocket"]
+
+
+@pytest.mark.anyio
 async def test_changes_below_the_best_quotes_are_not_dispatched() -> None:
     service, dispatched = await make_feed()
     await service._handle_websocket_message(book_snapshot(**TWO_SIDED))
