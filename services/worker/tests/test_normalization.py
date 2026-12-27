@@ -7,42 +7,41 @@ from worker.normalization import (
     market_catalog_row,
     market_snapshot_row,
     normalize_market,
-    normalize_ws_ticker_message,
 )
 
 
 def test_normalize_market_maps_kalshi_payload() -> None:
     raw_market = {
-        "ticker": "KXBTC-26APR-B90000",
-        "title": "BTC above 90k by Apr 26?",
-        "category": "crypto",
-        "close_time": "2026-04-26T23:59:59Z",
-        "status": "open",
-        "yes_bid": "44",
-        "yes_ask": "46",
-        "yes_bid_size": 120,
-        "yes_ask_size": 80,
+        "ticker": "KXHIGHNY-26DEC27-B45.5",
+        "title": "Will the maximum temperature be 45-46° on Dec 27, 2026?",
+        "category": "Climate and Weather",
+        "close_time": "2026-12-28T04:59:00Z",
+        "updated_time": "2026-12-26T15:00:00.910418Z",
+        "status": "active",
+        "yes_bid_dollars": "0.4400",
+        "yes_ask_dollars": "0.4600",
+        "yes_bid_size_fp": "120.50",
+        "yes_ask_size_fp": "80.00",
         "no_bid_dollars": "0.5400",
         "no_ask_dollars": "0.5600",
-        "last_price": "45",
-        "last_price_ts": "2026-04-05T13:00:00Z",
-        "volume": 5000,
-        "open_interest": 1500,
-        "sequence": 18,
+        "last_price_dollars": "0.4500",
+        "volume_fp": "5000.25",
+        "volume_24h_fp": "700.00",
+        "open_interest_fp": "1500.00",
     }
 
+    before = datetime.now(timezone.utc)
     market = normalize_market(raw_market, source="rest_poll")
 
-    assert market.ticker == "KXBTC-26APR-B90000"
-    assert market.timestamp == datetime(2026, 4, 5, 13, 0, tzinfo=timezone.utc)
-    assert market.yes_bid == Decimal("0.44")
-    assert market.yes_ask == Decimal("0.46")
-    assert market.no_bid == Decimal("0.5400")
-    assert market.no_ask == Decimal("0.5600")
-    assert market.no_bid_size == 80
-    assert market.no_ask_size == 120
+    assert market.ticker == "KXHIGHNY-26DEC27-B45.5"
+    # updated_time does not move with the quotes, so it cannot date them.
+    assert before <= market.timestamp <= datetime.now(timezone.utc)
+    assert (market.yes_bid, market.yes_ask) == (Decimal("0.44"), Decimal("0.46"))
+    assert (market.no_bid, market.no_ask) == (Decimal("0.54"), Decimal("0.56"))
+    assert (market.yes_bid_size, market.yes_ask_size) == (120, 80)
+    assert (market.no_bid_size, market.no_ask_size) == (80, 120)
+    assert (market.volume_24h, market.open_interest) == (5000, 1500)
     assert market.status == MarketStatus.OPEN
-    assert market.raw_sequence == 18
 
     catalog_row = market_catalog_row(raw_market, market)
     snapshot_row = market_snapshot_row(market)
@@ -50,9 +49,29 @@ def test_normalize_market_maps_kalshi_payload() -> None:
     assert catalog_row["ticker"] == market.ticker
     assert catalog_row["status"] == "open"
     assert snapshot_row["last_price"] == Decimal("0.45")
-    assert snapshot_row["no_bid"] == Decimal("0.5400")
-    assert snapshot_row["no_ask"] == Decimal("0.5600")
+    assert snapshot_row["no_ask"] == Decimal("0.56")
     assert snapshot_row["source"] == "rest_poll"
+
+
+def test_normalize_market_leaves_out_quotes_nobody_is_offering() -> None:
+    market = normalize_market(
+        {
+            "ticker": "KXHIGHNY-26DEC27-T53",
+            "status": "active",
+            "yes_bid_dollars": "0.0000",
+            "yes_bid_size_fp": "0.00",
+            "yes_ask_dollars": "0.0100",
+            "yes_ask_size_fp": "2529.70",
+            "no_bid_dollars": "0.9900",
+            "no_ask_dollars": "1.0000",
+        },
+        source="rest_poll",
+    )
+
+    assert (market.yes_bid, market.yes_bid_size) == (None, None)
+    assert (market.no_ask, market.no_ask_size) == (None, None)
+    assert (market.yes_ask, market.yes_ask_size) == (Decimal("0.01"), 2529)
+    assert (market.no_bid, market.no_bid_size) == (Decimal("0.99"), 2529)
 
 
 def test_normalize_market_accepts_decimal_price_inputs() -> None:
@@ -90,45 +109,3 @@ def test_serialize_market_state_for_redis() -> None:
     assert '"ticker": "KXETH-26APR-B2000"' in serialized
     assert '"yes_bid": "0.51"' in serialized
     assert '"source": "rest_poll"' in serialized
-
-
-def test_market_snapshot_row_includes_raw_sequence() -> None:
-    market = normalize_market(
-        {
-            "ticker": "KXBTC-26APR-B90000",
-            "status": "open",
-            "yes_bid": "45",
-            "yes_ask": "47",
-            "last_price_ts": "2026-04-05T13:00:00Z",
-            "seq": 42,
-        },
-        source="websocket",
-    )
-
-    row = market_snapshot_row(market)
-
-    assert row["raw_sequence"] == 42
-
-
-def test_normalize_ws_orderbook_snapshot_maps_no_side() -> None:
-    market = normalize_ws_ticker_message(
-        {
-            "type": "orderbook_snapshot",
-            "market_ticker": "KXBTC-26APR-B90000",
-            "seq": 7,
-            "msg": {
-                "yes": [[40, 12], [42, 10]],
-                "no": [[55, 8], [52, 20]],
-            },
-        }
-    )
-
-    assert market is not None
-    assert market.yes_bid == Decimal("0.42")
-    assert market.yes_bid_size == 10
-    assert market.no_bid == Decimal("0.55")
-    assert market.no_bid_size == 8
-    assert market.yes_ask == Decimal("0.45")
-    assert market.yes_ask_size == 8
-    assert market.no_ask == Decimal("0.58")
-    assert market.no_ask_size == 10

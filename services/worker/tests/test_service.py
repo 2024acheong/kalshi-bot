@@ -109,211 +109,241 @@ async def test_run_with_no_tickers_skips_ingestion_loops(caplog) -> None:
     assert "No watched tickers configured" in caplog.text
 
 
-@pytest.mark.anyio
-async def test_handle_websocket_message_persists_snapshot_and_cache() -> None:
-    repository = InMemoryMarketRepository()
-    cache = InMemoryMarketCache()
-    service = IngestionService(
-        tickers=["KXBTC-26APR-B90000"],
-        settings=WorkerSettings(),
-        kalshi_client=StubKalshiClient([]),
-        repository=repository,
-        cache=cache,
-        websocket_client=StubWebSocketClient(),
-    )
-
-    await service._handle_websocket_message(
-        {
-            "type": "ticker",
-            "market_ticker": "KXBTC-26APR-B90000",
-            "seq": 42,
-            "msg": {
-                "yes_bid": 45,
-                "yes_ask": 47,
-                "yes_bid_size": 100,
-                "yes_ask_size": 80,
-                "last_price": 46,
-                "volume": 5000,
-            },
-        }
-    )
-
-    assert len(repository.snapshot_rows) == 1
-    assert repository.snapshot_rows[0]["ticker"] == "KXBTC-26APR-B90000"
-    assert "market:KXBTC-26APR-B90000:state" in cache.data
+TICKER = "KXHIGHNY-26DEC27-B45.5"
 
 
-@pytest.mark.anyio
-async def test_handle_orderbook_snapshot_dispatches_runtime_update() -> None:
-    repository = InMemoryMarketRepository()
-    cache = InMemoryMarketCache()
+def catalog_market(**changes) -> dict:
+    return {
+        "ticker": TICKER,
+        "title": "Will the maximum temperature be 45-46° on Dec 27, 2026?",
+        "status": "active",
+        "close_time": "2026-12-28T04:59:00Z",
+        "yes_bid_dollars": "0.2000",
+        "yes_ask_dollars": "0.2200",
+        "yes_bid_size_fp": "10.00",
+        "yes_ask_size_fp": "10.00",
+        "last_price_dollars": "0.2100",
+        "volume_fp": "100.00",
+        "open_interest_fp": "50.00",
+        **changes,
+    }
+
+
+def book_snapshot(*, seq: int = 1, **sides) -> dict:
+    """An orderbook_snapshot message in the format Kalshi documents."""
+    return {
+        "type": "orderbook_snapshot",
+        "sid": 1,
+        "seq": seq,
+        "msg": {"market_ticker": TICKER, "market_id": "9b0f6b43", "clock": 1, **sides},
+    }
+
+
+def book_delta(side: str, price: str, delta: str, *, seq: int = 2, ts_ms=None) -> dict:
+    payload = {
+        "market_ticker": TICKER,
+        "market_id": "9b0f6b43",
+        "clock": seq,
+        "price_dollars": price,
+        "delta_fp": delta,
+        "side": side,
+    }
+    if ts_ms is not None:
+        payload["ts_ms"] = ts_ms
+    return {"type": "orderbook_delta", "sid": 1, "seq": seq, "msg": payload}
+
+
+def ticker_message(**changes) -> dict:
+    return {
+        "type": "ticker",
+        "sid": 2,
+        "msg": {
+            "market_ticker": TICKER,
+            "price_dollars": "0.4500",
+            "yes_bid_dollars": "0.3000",
+            "yes_ask_dollars": "0.3100",
+            "volume_fp": "250.00",
+            "open_interest_fp": "90.00",
+            "ts_ms": 1798333200000,
+            **changes,
+        },
+    }
+
+
+TWO_SIDED = {
+    "yes_dollars_fp": [["0.4400", "120.00"], ["0.4500", "100.00"]],
+    "no_dollars_fp": [["0.5300", "60.00"], ["0.5400", "80.50"]],
+}
+
+
+async def make_feed(repository=None, **market_changes):
+    """A service that knows one market, and the list of updates it sends to strategies."""
     dispatched = []
 
     async def on_market_update(market):
         dispatched.append(market)
 
     service = IngestionService(
-        tickers=["KXBTC-26APR-B90000"],
+        tickers=[TICKER],
         settings=WorkerSettings(),
-        kalshi_client=StubKalshiClient([]),
-        repository=repository,
-        cache=cache,
+        kalshi_client=StubKalshiClient([catalog_market(**market_changes)]),
+        repository=repository or InMemoryMarketRepository(),
+        cache=InMemoryMarketCache(),
         websocket_client=StubWebSocketClient(),
         on_market_update=on_market_update,
     )
-
-    await service._handle_websocket_message(
-        {
-            "type": "orderbook_snapshot",
-            "market_ticker": "KXBTC-26APR-B90000",
-            "seq": 7,
-            "sid": 1,
-            "msg": {
-                "yes": [[44, 120], [45, 100]],
-                "no": [[54, 80], [53, 60]],
-            },
-        }
-    )
-
-    assert len(repository.snapshot_rows) == 1
-    assert repository.snapshot_rows[0]["ticker"] == "KXBTC-26APR-B90000"
-    assert "market:KXBTC-26APR-B90000:state" in cache.data
-    assert len(dispatched) == 1
-    assert dispatched[0].ticker == "KXBTC-26APR-B90000"
-    assert dispatched[0].yes_bid == Decimal("0.45")
-    assert dispatched[0].yes_ask == Decimal("0.46")
-    assert dispatched[0].yes_bid_size == 100
-    assert dispatched[0].yes_ask_size == 80
-
-
-@pytest.mark.anyio
-async def test_websocket_update_is_enriched_with_catalog_close_time() -> None:
-    close_time = datetime.now(timezone.utc) + timedelta(hours=24)
-    repository = InMemoryMarketRepository()
-    cache = InMemoryMarketCache()
-    dispatched = []
-
-    async def on_market_update(market):
-        dispatched.append(market)
-
-    service = IngestionService(
-        tickers=["KXBTC-26APR-B90000"],
-        settings=WorkerSettings(),
-        kalshi_client=StubKalshiClient(
-            [
-                {
-                    "ticker": "KXBTC-26APR-B90000",
-                    "title": "BTC above 90k by Apr 26?",
-                    "status": "open",
-                    "last_price_ts": datetime.now(timezone.utc).isoformat(),
-                    "close_time": close_time.isoformat(),
-                    "yes_bid": "44",
-                    "yes_ask": "46",
-                }
-            ]
-        ),
-        repository=repository,
-        cache=cache,
-        websocket_client=StubWebSocketClient(),
-        on_market_update=on_market_update,
-    )
-
     await service._sync_catalog()
-    await service._handle_websocket_message(
-        {
-            "type": "orderbook_snapshot",
-            "market_ticker": "KXBTC-26APR-B90000",
-            "seq": 7,
-            "sid": 1,
-            "msg": {
-                "yes": [[44, 120], [45, 100]],
-                "no": [[54, 80], [53, 60]],
-            },
-        }
-    )
-
-    assert dispatched
-    assert dispatched[-1].close_time == close_time
+    return service, dispatched
 
 
 @pytest.mark.anyio
-async def test_handle_orderbook_delta_reconstructs_market_update() -> None:
-    repository = InMemoryMarketRepository()
-    cache = InMemoryMarketCache()
-    dispatched = []
+async def test_order_book_snapshot_sets_both_sides() -> None:
+    service, dispatched = await make_feed()
 
-    async def on_market_update(market):
-        dispatched.append(market)
+    await service._handle_websocket_message(book_snapshot(seq=7, **TWO_SIDED))
 
-    service = IngestionService(
-        tickers=["KXBTC-26APR-B90000"],
-        settings=WorkerSettings(),
-        kalshi_client=StubKalshiClient([]),
-        repository=repository,
-        cache=cache,
-        websocket_client=StubWebSocketClient(),
-        on_market_update=on_market_update,
-    )
+    [market] = dispatched
+    assert (market.yes_bid, market.yes_ask) == (Decimal("0.45"), Decimal("0.46"))
+    assert (market.no_bid, market.no_ask) == (Decimal("0.54"), Decimal("0.55"))
+    assert (market.yes_bid_size, market.yes_ask_size) == (100, 80)
+    assert (market.no_bid_size, market.no_ask_size) == (80, 100)
+    assert market.source == "websocket"
+    assert market.raw_sequence == 7
+    assert market.close_time == datetime(2026, 12, 28, 4, 59, tzinfo=timezone.utc)
+    assert f"market:{TICKER}:state" in service._cache.data
+
+
+@pytest.mark.anyio
+async def test_missing_side_is_not_filled_from_the_catalog() -> None:
+    service, dispatched = await make_feed()
 
     await service._handle_websocket_message(
-        {
-            "type": "orderbook_snapshot",
-            "market_ticker": "KXBTC-26APR-B90000",
-            "seq": 7,
-            "sid": 1,
-            "msg": {
-                "yes": [[44, 120], [45, 100]],
-                "no": [[54, 80]],
-            },
-        }
-    )
-    await service._handle_websocket_message(
-        {
-            "type": "orderbook_delta",
-            "market_ticker": "KXBTC-26APR-B90000",
-            "seq": 8,
-            "sid": 1,
-            "msg": {
-                "side": "yes",
-                "price": 46,
-                "delta": 50,
-            },
-        }
+        book_snapshot(no_dollars_fp=[["0.9900", "2529.70"]])
     )
 
-    assert len(repository.snapshot_rows) == 2
+    [market] = dispatched
+    assert (market.yes_bid, market.yes_ask) == (None, Decimal("0.01"))
+    assert (market.no_bid, market.no_ask) == (Decimal("0.99"), None)
+    assert market.no_ask_size is None
+
+
+@pytest.mark.anyio
+async def test_order_book_deltas_move_the_best_quotes() -> None:
+    service, dispatched = await make_feed()
+    await service._handle_websocket_message(book_snapshot(**TWO_SIDED))
+
+    await service._handle_websocket_message(book_delta("no", "0.5400", "-80.50"))
+    assert (dispatched[-1].yes_ask, dispatched[-1].yes_ask_size) == (Decimal("0.47"), 60)
+
+    # Prices can be finer than one cent.
+    await service._handle_websocket_message(
+        book_delta("yes", "0.4550", "25.00", seq=3, ts_ms=1798333200000)
+    )
+    assert (dispatched[-1].yes_bid, dispatched[-1].yes_bid_size) == (Decimal("0.455"), 25)
+    assert dispatched[-1].no_ask == Decimal("0.545")
+    assert dispatched[-1].timestamp == datetime.fromtimestamp(1798333200, timezone.utc)
+
+
+@pytest.mark.anyio
+async def test_new_book_is_dispatched_even_if_polling_saw_the_same_quotes() -> None:
+    service, dispatched = await make_feed()
+    await service._reconcile_via_rest([TICKER])
+
+    await service._handle_websocket_message(
+        book_snapshot(yes_dollars_fp=[["0.2000", "10.00"]], no_dollars_fp=[["0.7800", "10.00"]])
+    )
+
+    assert [market.source for market in dispatched] == ["rest_snapshot", "websocket"]
+
+
+@pytest.mark.anyio
+async def test_changes_below_the_best_quotes_are_not_dispatched() -> None:
+    service, dispatched = await make_feed()
+    await service._handle_websocket_message(book_snapshot(**TWO_SIDED))
+
+    await service._handle_websocket_message(book_delta("yes", "0.4400", "5.00"))
+
+    assert len(dispatched) == 1
+
+
+@pytest.mark.anyio
+async def test_crossed_quotes_are_not_dispatched() -> None:
+    service, dispatched = await make_feed()
+    await service._handle_websocket_message(book_snapshot(**TWO_SIDED))
+
+    await service._handle_websocket_message(book_delta("yes", "0.4700", "10.00", seq=2))
+    assert len(dispatched) == 1
+
+    await service._handle_websocket_message(book_delta("no", "0.5400", "-80.50", seq=3))
+    await service._handle_websocket_message(book_delta("no", "0.5300", "-60.00", seq=4))
+    assert dispatched[-1].yes_bid == Decimal("0.47")
+
+
+@pytest.mark.anyio
+async def test_ticker_message_updates_statistics_but_not_quotes() -> None:
+    service, dispatched = await make_feed()
+
+    await service._handle_websocket_message(ticker_message())
+    assert dispatched == []  # There is no book to quote from yet.
+
+    await service._handle_websocket_message(book_snapshot(**TWO_SIDED))
+    await service._handle_websocket_message(ticker_message(volume_fp="300.00"))
+
+    market = dispatched[-1]
+    assert (market.yes_bid, market.no_ask) == (Decimal("0.45"), Decimal("0.55"))
+    assert market.last_price == Decimal("0.45")
+    assert (market.volume_24h, market.open_interest) == (300, 90)
+
+
+@pytest.mark.anyio
+async def test_polling_takes_over_from_a_lost_connection_until_books_return() -> None:
+    service, dispatched = await make_feed()
+    await service._handle_websocket_message(book_snapshot(**TWO_SIDED))
+
+    # A poll that was already running must not replace the newer live book.
+    await service._reconcile_via_rest([TICKER])
+    assert len(dispatched) == 1
+
+    await service._handle_websocket_disconnect()
+    assert service._using_websocket is False
+    await service._reconcile_via_rest([TICKER])
+    assert dispatched[-1].yes_bid == Decimal("0.20")
+    assert dispatched[-1].source == "rest_snapshot"
+
+    # Changes before the new snapshot have no book to apply to.
+    await service._handle_websocket_message(book_delta("yes", "0.4600", "5.00"))
     assert len(dispatched) == 2
-    assert dispatched[-1].yes_bid == Decimal("0.46")
-    assert dispatched[-1].yes_bid_size == 50
+
+    await service._handle_websocket_message(book_snapshot(**TWO_SIDED))
+    assert dispatched[-1].yes_bid == Decimal("0.45")
+    assert service._using_websocket is True
+
+
+@pytest.mark.anyio
+async def test_snapshots_save_only_the_latest_change() -> None:
+    repository = InMemoryMarketRepository()
+    service, dispatched = await make_feed(repository)
+    await service._handle_websocket_message(book_snapshot(**TWO_SIDED))
+    await service._handle_websocket_message(book_delta("yes", "0.4550", "25.00"))
+    assert len(dispatched) == 2
+    assert repository.snapshot_rows == []
+
+    await service._save_snapshots()
+    await service._save_snapshots()
+
+    [row] = repository.snapshot_rows
+    assert (row["yes_bid"], row["no_ask"]) == (Decimal("0.455"), Decimal("0.545"))
 
 
 @pytest.mark.anyio
 async def test_snapshot_persistence_error_does_not_raise(caplog) -> None:
-    cache = InMemoryMarketCache()
-    service = IngestionService(
-        tickers=["KXBTC-26APR-B90000"],
-        settings=WorkerSettings(),
-        kalshi_client=StubKalshiClient([]),
-        repository=FailingSnapshotRepository(),
-        cache=cache,
-        websocket_client=StubWebSocketClient(),
-    )
+    service, dispatched = await make_feed(FailingSnapshotRepository())
+    await service._handle_websocket_message(book_snapshot(**TWO_SIDED))
 
-    await service._handle_websocket_message(
-        {
-            "type": "orderbook_snapshot",
-            "market_ticker": "KXBTC-26APR-B90000",
-            "seq": 7,
-            "sid": 1,
-            "msg": {
-                "yes": [[44, 120], [45, 100]],
-                "no": [[54, 80]],
-            },
-        }
-    )
+    await service._save_snapshots()
 
-    assert "Skipping market snapshot for KXBTC-26APR-B90000" in caplog.text
-    assert cache.data == {}
+    assert len(dispatched) == 1
+    assert f"Skipping market snapshot for {TICKER}" in caplog.text
 
 
 @pytest.mark.anyio

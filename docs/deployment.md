@@ -72,8 +72,9 @@ Set these on Railway services that need them:
 - `SUPABASE_URL`
 - `SUPABASE_SECRET_KEY` or `SUPABASE_SERVICE_KEY`
 - `DATABASE_URL` for the worker: the Supabase **Session pooler** connection string (port 5432). Without it, the worker does not save price snapshots.
-- `KALSHI_API_KEY`
-- `KALSHI_PRIVATE_KEY_FILE` or equivalent mounted secret path
+- `KALSHI_API_KEY_ID` for the worker. Without it Kalshi refuses the live connection, and the worker only checks prices every 30 seconds.
+- `KALSHI_PRIVATE_KEY` (the key itself) or `KALSHI_PRIVATE_KEY_PATH` (a mounted file) for the worker
+- `SNAPSHOT_INTERVAL_SECONDS=60` (optional): how often the worker saves a price snapshot of each market that changed. At 60 seconds, 20 markets fill the 200,000 rows that are kept in about 7 days. Strategies still see every change.
 - `KALSHI_USE_DEMO=true`
 - `KALSHI_LIVE_ENABLED=false`
 - `FRED_API_KEY` for macro cron
