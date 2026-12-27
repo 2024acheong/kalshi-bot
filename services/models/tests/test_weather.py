@@ -32,8 +32,10 @@ from services.models.weather.outcomes import (
     store_temperature_outcome,
 )
 from services.models.weather.train import (
+    InsufficientTrainingData,
     _canonical_city_code,
     _load_real_training_rows,
+    train_weather_model,
 )
 
 
@@ -620,3 +622,23 @@ def test_estimator_clips_output_to_valid_range(monkeypatch) -> None:
     monkeypatch.setattr(estimator, "_resolve_threshold_strike_type", lambda ticker: "greater")
 
     assert estimator.estimate(make_market("KXHIGHMIA-26MAR24-T80"), make_features()) == 0.99
+
+
+def test_training_waits_when_no_forecast_has_a_settled_market(monkeypatch) -> None:
+    monkeypatch.delenv("ALLOW_SYNTHETIC_MODEL_TRAINING", raising=False)
+    monkeypatch.setattr("services.models.weather.train._load_real_training_rows", lambda: None)
+    monkeypatch.setattr("services.models.weather.train._latest_forecast_issued_at", lambda: None)
+
+    with pytest.raises(InsufficientTrainingData, match="Latest stored forecast: none"):
+        train_weather_model()
+
+
+def test_training_reports_a_failed_query_as_an_error(monkeypatch) -> None:
+    def fail():
+        raise ConnectionError("database unavailable")
+
+    monkeypatch.delenv("ALLOW_SYNTHETIC_MODEL_TRAINING", raising=False)
+    monkeypatch.setattr("services.models.weather.train._load_real_training_rows", fail)
+
+    with pytest.raises(ConnectionError):
+        train_weather_model()
