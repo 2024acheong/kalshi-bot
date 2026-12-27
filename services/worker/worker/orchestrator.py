@@ -20,10 +20,19 @@ class ManagedRuntime:
 class MultiStrategyOrchestrator:
     def __init__(self, runtimes: list[ManagedRuntime]) -> None:
         self.runtimes = runtimes
-        self._runtimes_by_ticker: dict[str, list[ManagedRuntime]] = {}
-        for managed in runtimes:
+        self._runtimes_by_ticker = self._index_by_ticker()
+
+    def _index_by_ticker(self) -> dict[str, list[ManagedRuntime]]:
+        index: dict[str, list[ManagedRuntime]] = {}
+        for managed in self.runtimes:
             for ticker in managed.runtime.tickers:
-                self._runtimes_by_ticker.setdefault(ticker, []).append(managed)
+                index.setdefault(ticker, []).append(managed)
+        return index
+
+    def set_tickers(self, tickers_by_run: dict[str, list[str]]) -> None:
+        for managed in self.runtimes:
+            managed.runtime.set_tickers(tickers_by_run[managed.run_id])
+        self._runtimes_by_ticker = self._index_by_ticker()
 
     @property
     def watched_tickers(self) -> list[str]:

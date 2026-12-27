@@ -104,6 +104,17 @@ class TradingRuntime:
         reserved_cash = Decimal(str(self._paper_account.get("reserved_cash", "0")))
         return cash_balance - reserved_cash >= estimate_order_cash(intent)
 
+    @property
+    def held_tickers(self) -> set[str]:
+        """Markets with an open position or a resting order."""
+        return {position.ticker for position in self._open_positions.values()} | {
+            order.intent.ticker for order in self._resting_orders.get_open_orders()
+        }
+
+    def set_tickers(self, tickers: list[str]) -> None:
+        self.tickers = tickers
+        self._history = {ticker: self._history.get(ticker, []) for ticker in tickers}
+
     def restore_resting_orders(self, orders: list[RestingOrder]) -> None:
         for order in orders:
             self._resting_orders.restore_order(order)

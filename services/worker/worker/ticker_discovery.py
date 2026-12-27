@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -60,6 +60,38 @@ async def discover_live_tickers(
         for market in ranked[: config.limit]
         if market.get("ticker") is not None
     ]
+
+
+async def refresh_live_tickers(
+    client: KalshiRestClient,
+    config: TickerDiscoveryConfig,
+    *,
+    watched: list[str],
+    held: set[str],
+) -> list[str]:
+    """
+    Replace watched markets that closed or lost their quotes with the best new ones.
+
+    Markets that are still tradable stay, because strategies build up price history
+    for them. Held markets (open position or resting order) stay until they close,
+    on top of the configured limit.
+    """
+    open_markets = await client.get_markets(sorted({*watched, *held}))
+    tradable = {
+        str(market["ticker"]) for market in _eligible_markets(open_markets, config.min_volume)
+    }
+    kept = [ticker for ticker in watched if ticker in tradable][: config.limit]
+
+    if len(kept) < config.limit:
+        candidates = await discover_live_tickers(
+            client,
+            replace(config, limit=config.limit + len(kept)),
+        )
+        new = [ticker for ticker in candidates if ticker not in kept]
+        kept.extend(new[: config.limit - len(kept)])
+
+    still_open = {str(market["ticker"]) for market in open_markets if market.get("ticker")}
+    return kept + sorted((held & still_open) - set(kept))
 
 
 def _series_tickers_for_strategy(config: TickerDiscoveryConfig) -> tuple[str, ...]:

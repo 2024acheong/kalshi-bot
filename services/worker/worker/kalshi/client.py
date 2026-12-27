@@ -23,7 +23,7 @@ class KalshiRestClient:
     async def get_markets(self, tickers: list[str]) -> list[dict[str, Any]]:
         if not tickers:
             return []
-        response = await self._http_client.get(
+        response = await self._get_with_rate_limit_retry(
             f"{self._base_url}/markets",
             params={
                 "limit": len(tickers),
