@@ -79,6 +79,7 @@ Set these on Railway services that need them:
 - `OPERATOR_PASSWORD`
 - `CORS_ALLOWED_ORIGINS=https://your-vercel-app.vercel.app`
 - `WEATHER_OUTCOME_CITIES=NYC`
+- `TICKER_REFRESH_INTERVAL_SECONDS=300` (optional): how often the worker replaces markets that have closed
 
 Keep live trading disabled until paper performance and kill-switch/risk checks are proven.
 

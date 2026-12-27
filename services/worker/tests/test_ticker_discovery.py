@@ -8,6 +8,7 @@ from worker.ticker_discovery import (
     MICROSTRUCTURE_SERIES_TICKERS,
     TickerDiscoveryConfig,
     discover_live_tickers,
+    refresh_live_tickers,
 )
 
 
@@ -239,3 +240,62 @@ def test_microstructure_weather_series_exist() -> None:
     weather = {ticker for ticker in MICROSTRUCTURE_SERIES_TICKERS if ticker.startswith("KXHIGH")}
 
     assert weather and weather <= set(WEATHER_SERIES_TICKERS)
+
+
+class RefreshClient:
+    def __init__(self, open_markets: list[dict]) -> None:
+        self.open_markets = {market["ticker"]: market for market in open_markets}
+        self.list_calls = 0
+
+    async def get_markets(self, tickers: list[str]) -> list[dict]:
+        return [self.open_markets[ticker] for ticker in tickers if ticker in self.open_markets]
+
+    async def list_markets(self, **_kwargs):
+        self.list_calls += 1
+        return list(self.open_markets.values()), None
+
+
+def quoted(ticker: str, volume: int, **overrides) -> dict:
+    return {
+        "ticker": ticker,
+        "status": "active",
+        "volume": volume,
+        "yes_bid": 45,
+        "yes_ask": 47,
+        **overrides,
+    }
+
+
+REFRESH_CONFIG = TickerDiscoveryConfig(limit=2, series_tickers=("SERIES",))
+
+
+@pytest.mark.anyio
+async def test_refresh_replaces_only_closed_markets() -> None:
+    client = RefreshClient([quoted("KEPT", 1), quoted("BEST", 90), quoted("SECOND", 50)])
+
+    tickers = await refresh_live_tickers(
+        client, REFRESH_CONFIG, watched=["CLOSED", "KEPT"], held=set()
+    )
+
+    assert tickers == ["KEPT", "BEST"]
+
+
+@pytest.mark.anyio
+async def test_refresh_skips_discovery_while_every_market_is_tradable() -> None:
+    client = RefreshClient([quoted("A", 1), quoted("B", 1), quoted("BEST", 90)])
+
+    tickers = await refresh_live_tickers(client, REFRESH_CONFIG, watched=["A", "B"], held=set())
+
+    assert tickers == ["A", "B"]
+    assert client.list_calls == 0
+
+
+@pytest.mark.anyio
+async def test_refresh_keeps_held_markets_until_they_close() -> None:
+    client = RefreshClient([quoted("A", 1), quoted("B", 1), quoted("HELD", 1, yes_bid=0)])
+
+    tickers = await refresh_live_tickers(
+        client, REFRESH_CONFIG, watched=["A", "HELD"], held={"HELD", "HELD_CLOSED"}
+    )
+
+    assert tickers == ["A", "B", "HELD"]

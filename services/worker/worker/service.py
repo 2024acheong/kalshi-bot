@@ -97,6 +97,27 @@ class IngestionService:
         await self._cache.close()
         await self._repository.close()
 
+    async def update_tickers(self, tickers: list[str]) -> None:
+        """
+        Watch a new set of markets without restarting the service.
+        """
+        added = [ticker for ticker in tickers if ticker not in self._tickers]
+        removed = [ticker for ticker in self._tickers if ticker not in tickers]
+        if not added and not removed:
+            return
+
+        # Snapshots need a market_catalog row, so new markets are saved first.
+        if added:
+            await self._reconcile_via_rest(added)
+        self._tickers = tickers
+        for ticker in removed:
+            self._last_update_at.pop(ticker, None)
+            self._stale_alerted_tickers.discard(ticker)
+            self._orderbooks.pop(ticker, None)
+            self._catalog_markets.pop(ticker, None)
+        await self._websocket_client.update_tickers(tickers)
+        self._logger.info("Watched tickers changed: added=%s removed=%s", added, removed)
+
     async def persist_market_catalog(self, raw_market: dict[str, Any]) -> MarketState:
         market = normalize_market(raw_market, source="rest_snapshot")
         await self._repository.upsert_catalog(raw_market, market)

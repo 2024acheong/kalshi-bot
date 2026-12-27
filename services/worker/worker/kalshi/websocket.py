@@ -55,6 +55,16 @@ class KalshiWebSocketClient:
         self._sid_to_ticker: dict[int, str] = {}
         self._stop_event = asyncio.Event()
         self._websocket: Any = None
+        self._resubscribing = False
+
+    async def update_tickers(self, tickers: list[str]) -> None:
+        """
+        Change the subscribed markets by reconnecting, without reporting an outage.
+        """
+        self._tickers = tickers
+        if self._websocket is not None:
+            self._resubscribing = True
+            await self._websocket.close()
 
     async def run(self) -> None:
         if not self._tickers:
@@ -68,6 +78,7 @@ class KalshiWebSocketClient:
 
         reconnect_index = 0
         has_connected_once = False
+        planned_reconnect = False
 
         while not self._stop_event.is_set():
             try:
@@ -78,11 +89,16 @@ class KalshiWebSocketClient:
                     open_timeout=OPEN_TIMEOUT_SECONDS,
                 ) as websocket:
                     self._websocket = websocket
+                    self._resubscribing = False
+                    # Subscription ids and sequence numbers start again on each connection.
+                    self._last_sequence.clear()
+                    self._sid_to_ticker.clear()
                     self._logger.info("Kalshi websocket connected")
                     await self._subscribe(websocket)
-                    if has_connected_once:
+                    if has_connected_once and not planned_reconnect:
                         await self._maybe_await(self._on_reconnect())
                     has_connected_once = True
+                    planned_reconnect = False
                     reconnect_index = 0
                     await self._consume_messages(websocket)
             except SequenceGapError:
@@ -95,6 +111,9 @@ class KalshiWebSocketClient:
             except Exception:
                 if self._stop_event.is_set():
                     break
+                planned_reconnect = self._take_resubscribe_request()
+                if planned_reconnect:
+                    continue
                 await self._maybe_await(self._on_disconnect())
                 delay = RECONNECT_DELAYS[min(reconnect_index, len(RECONNECT_DELAYS) - 1)]
                 reconnect_index += 1
@@ -106,8 +125,9 @@ class KalshiWebSocketClient:
                 self._websocket = None
                 await asyncio.sleep(delay)
             else:
+                planned_reconnect = self._take_resubscribe_request()
                 self._websocket = None
-                if not self._stop_event.is_set():
+                if not self._stop_event.is_set() and not planned_reconnect:
                     await self._maybe_await(self._on_disconnect())
                     delay = RECONNECT_DELAYS[min(reconnect_index, len(RECONNECT_DELAYS) - 1)]
                     reconnect_index += 1
@@ -116,6 +136,13 @@ class KalshiWebSocketClient:
                         delay,
                     )
                     await asyncio.sleep(delay)
+
+    def _take_resubscribe_request(self) -> bool:
+        requested = self._resubscribing
+        self._resubscribing = False
+        if requested:
+            self._websocket = None
+        return requested
 
     def _handshake_headers(self) -> dict[str, str] | None:
         if self._credentials is None:

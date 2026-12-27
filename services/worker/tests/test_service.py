@@ -44,6 +44,10 @@ class StubWebSocketClient:
     def __init__(self, message: dict | None = None) -> None:
         self._message = message
         self.stopped = False
+        self.updated_tickers: list[list[str]] = []
+
+    async def update_tickers(self, tickers: list[str]) -> None:
+        self.updated_tickers.append(tickers)
 
     async def run(self) -> None:
         return None
@@ -351,3 +355,44 @@ async def test_kalshi_client_returns_empty_on_404() -> None:
         markets = await client.get_markets(["DOES-NOT-EXIST"])
 
     assert markets == []
+
+
+def make_refresh_service(markets: list[dict], tickers: list[str]):
+    repository = InMemoryMarketRepository()
+    websocket_client = StubWebSocketClient()
+    client = StubKalshiClient(markets)
+    service = IngestionService(
+        tickers=tickers,
+        settings=WorkerSettings(),
+        kalshi_client=client,
+        repository=repository,
+        cache=InMemoryMarketCache(),
+        websocket_client=websocket_client,
+    )
+    return service, repository, websocket_client, client
+
+
+@pytest.mark.anyio
+async def test_update_tickers_saves_new_markets_before_subscribing() -> None:
+    service, repository, websocket_client, client = make_refresh_service(
+        [{"ticker": "NEW", "title": "New", "status": "active", "yes_bid": "44", "yes_ask": "46"}],
+        ["KEPT", "CLOSED"],
+    )
+    service._last_update_at["CLOSED"] = datetime.now(timezone.utc)
+
+    await service.update_tickers(["KEPT", "NEW"])
+
+    assert client.get_markets_calls == [["NEW"]]
+    assert [row["ticker"] for row in repository.catalog_rows] == ["NEW"]
+    assert websocket_client.updated_tickers == [["KEPT", "NEW"]]
+    assert "CLOSED" not in service._last_update_at
+
+
+@pytest.mark.anyio
+async def test_update_tickers_does_nothing_when_markets_are_unchanged() -> None:
+    service, _repository, websocket_client, client = make_refresh_service([], ["A", "B"])
+
+    await service.update_tickers(["B", "A"])
+
+    assert client.get_markets_calls == []
+    assert websocket_client.updated_tickers == []
