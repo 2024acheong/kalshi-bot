@@ -1,261 +1,295 @@
-import { formatAge, formatCurrency, formatDateTime, formatNumber } from '@/components/Format'
-import { StatusBadge } from '@/components/StatusBadge'
+import { LocalTime } from '@/components/LocalTime'
+import { OrdersTable, type OrderView } from '@/components/OrdersTable'
+import { ProfitChart } from '@/components/ProfitChart'
 import { fetchAllRows } from '@/lib/fetchAllRows'
+import { formatAge, formatCurrency, formatName, formatPercent, formatProfit, profitClass } from '@/lib/format'
+import { computeProfit, type LedgerRow } from '@/lib/profit'
 import { supabase } from '@/lib/supabase'
 
 export const dynamic = 'force-dynamic'
 
-type FillRow = {
-  id: string
-  fill_price: number | string | null
-  fill_qty: number | null
-  fee: number | string | null
-  fill_type: string | null
-  created_at: string | null
+const MAX_LEDGER_ROWS = 50000
+const WORKER_STALE_MS = 3 * 60 * 1000
+
+const MODEL_LABELS: Record<string, string> = {
+  weather_bracket_model: 'Weather',
+  macro_threshold_model: 'Economic data',
+}
+
+type Config = { name: string; version: number }
+
+type AccountRow = { id: string; strategy_configs: Config | null }
+
+type ModelRow = {
+  name: string
+  trained_at: string
+  train_metrics_json: {
+    accuracy?: number
+    log_loss?: number
+    training_rows?: number
+    synthetic_placeholder?: boolean
+  } | null
 }
 
 type OrderRow = {
   id: string
-  ticker: string | null
-  intent: string | null
+  ticker: string
   side: string | null
   price: number | string | null
   qty: number | null
-  risk_decision: string | null
-  status: string | null
-  created_at: string | null
-  fills?: FillRow[] | null
+  status: string
+  created_at: string
+  metadata_json: { blocked_by?: string | null } | null
+  market_catalog: { title: string } | null
+  signals: { is_exit: boolean | null } | null
+  strategy_runs: { strategy_configs: Config | null } | null
+  fills: { fill_price: number | string; fill_qty: number }[]
 }
 
-type OrderMetricRow = {
-  id: string
-  risk_decision: string | null
-  fills?: { id: string }[] | null
+function ordersQuery() {
+  return supabase
+    .from('orders')
+    .select(`
+      id, ticker, side, price, qty, status, created_at, metadata_json,
+      market_catalog ( title ),
+      signals ( is_exit:signal_payload->is_closing_order ),
+      strategy_runs ( strategy_configs ( name, version ) ),
+      fills ( fill_price, fill_qty )
+    `)
+    .order('created_at', { ascending: false })
+    .limit(100)
 }
 
-function startOfTodayIso() {
-  const start = new Date()
-  start.setHours(0, 0, 0, 0)
-  return start.toISOString()
+function toOrderView(order: OrderRow): OrderView {
+  const filledQty = order.fills.reduce((total, fill) => total + fill.fill_qty, 0)
+  const filledCost = order.fills.reduce(
+    (total, fill) => total + fill.fill_qty * Number(fill.fill_price),
+    0,
+  )
+  const orderPrice = order.price === null ? null : Number(order.price)
+  return {
+    id: order.id,
+    createdAt: order.created_at,
+    ticker: order.ticker,
+    title: order.market_catalog?.title ?? null,
+    strategy: order.strategy_runs?.strategy_configs?.name ?? null,
+    side: order.side,
+    isExit: order.signals?.is_exit === true,
+    price: filledQty > 0 ? filledCost / filledQty : orderPrice,
+    qty: order.qty ?? 0,
+    filledQty,
+    status: order.status,
+    blockedBy: order.status === 'rejected' ? order.metadata_json?.blocked_by ?? null : null,
+  }
 }
 
-function fillGross(fill: FillRow) {
-  return Number(fill.fill_qty ?? 0) * Number(fill.fill_price ?? 0)
+function latestModel(name: string) {
+  return supabase
+    .from('model_registry')
+    .select('name,trained_at,train_metrics_json')
+    .eq('name', name)
+    .order('trained_at', { ascending: false })
+    .limit(1)
 }
 
-export default async function OverviewPage() {
-  const startIso = startOfTodayIso()
-
-  const [
-    ordersToday,
-    fillsToday,
-    orderMetricsToday,
-    latestSnapshot,
-    latestHeartbeat,
-    recentOrders,
-  ] = await Promise.all([
-    supabase
-      .from('orders')
-      .select('id', { count: 'exact', head: true })
-      .gte('created_at', startIso),
-    fetchAllRows<FillRow>((from, to) =>
-      supabase
-        .from('fills')
-        .select('id,fill_qty,fill_price,fee,fill_type,created_at')
-        .gte('created_at', startIso)
-        .range(from, to),
+export default async function DashboardPage() {
+  const [ledger, accounts, weather, macro, placed, blocked, heartbeat] = await Promise.all([
+    fetchAllRows<LedgerRow>(
+      (from, to) =>
+        supabase
+          .from('paper_ledger_entries')
+          .select('account_id,ticker,side,entry_type,amount,metadata_json,created_at')
+          .in('entry_type', ['fill_debit', 'fill_fee', 'realized_credit', 'adjustment'])
+          .order('created_at')
+          .order('id')
+          .range(from, to),
+      1000,
+      MAX_LEDGER_ROWS,
     ),
-    fetchAllRows<OrderMetricRow>((from, to) =>
-      supabase
-        .from('orders')
-        .select(`
-          id,
-          risk_decision,
-          fills (
-            id
-          )
-        `)
-        .gte('created_at', startIso)
-        .range(from, to),
-    ),
-    supabase
-      .from('market_snapshots')
-      .select('created_at')
-      .order('created_at', { ascending: false })
-      .limit(1),
+    supabase.from('paper_accounts').select('id,strategy_configs(name,version)'),
+    latestModel('weather_bracket_model'),
+    latestModel('macro_threshold_model'),
+    ordersQuery().neq('status', 'rejected'),
+    ordersQuery().eq('status', 'rejected'),
     supabase
       .from('system_events')
-      .select('created_at,payload_json')
+      .select('created_at')
       .eq('event_type', 'worker_heartbeat')
       .order('created_at', { ascending: false })
       .limit(1),
-    supabase
-      .from('orders')
-      .select(`
-        id,
-        ticker,
-        intent,
-        side,
-        price,
-        qty,
-        risk_decision,
-        status,
-        created_at,
-        fills (
-          id,
-          fill_price,
-          fill_qty,
-          fee,
-          fill_type,
-          created_at
-        )
-      `)
-      .order('created_at', { ascending: false })
-      .limit(15),
   ])
 
-  const fills = fillsToday.data
-  const orderMetrics = orderMetricsToday.data
-  const grossExposure = fills.reduce((total, fill) => total + fillGross(fill), 0)
-  const feesPaid = fills.reduce((total, fill) => total + Number(fill.fee ?? 0), 0)
-  const latestSnapshotAt = latestSnapshot.data?.[0]?.created_at ?? null
-  const latestHeartbeatAt = latestHeartbeat.data?.[0]?.created_at ?? null
-  const latestActivity = latestHeartbeatAt ?? latestSnapshotAt
-  const workerIsStale =
-    !latestActivity || Date.now() - new Date(latestActivity).getTime() > 2 * 60 * 1000
-  const recent = (recentOrders.data ?? []) as OrderRow[]
-  const allowedOrders = orderMetrics.filter((order) => order.risk_decision === 'allow').length
-  const blockedOrders = orderMetrics.filter((order) => order.risk_decision === 'block').length
-  const filledOrders = orderMetrics.filter((order) => (order.fills ?? []).length > 0).length
-  const activityBars = recent.length > 0
-    ? recent
-        .slice()
-        .reverse()
-        .map((order, index) => {
-          const qty = Number(order.qty ?? 0)
-          const base = 18 + ((index + 1) / Math.max(recent.length, 1)) * 54
-          return Math.min(100, Math.max(18, base + qty))
-        })
-    : [24, 30, 28, 42, 38, 55, 51, 66, 63, 74, 70, 82, 78, 88, 84]
+  const error = [ledger, accounts, weather, macro, placed, blocked, heartbeat].find(
+    (response) => response.error,
+  )?.error
+  if (error) {
+    return (
+      <>
+        <h1>Kalshi Bot</h1>
+        <p className="card notice">Could not load data from Supabase: {error.message}</p>
+      </>
+    )
+  }
+
+  const now = Date.now()
+  const { accounts: profits, points } = computeProfit(ledger.data)
+  const strategies = ((accounts.data ?? []) as unknown as AccountRow[])
+    .map((account) => ({
+      id: account.id,
+      config: account.strategy_configs,
+      ...(profits.get(account.id) ?? { profit: 0, fees: 0, closed: 0, wins: 0, openCost: 0 }),
+    }))
+    .sort((a, b) => b.profit - a.profit)
+  const totals = [...profits.values()].reduce(
+    (sum, row) => ({
+      profit: sum.profit + row.profit,
+      fees: sum.fees + row.fees,
+      closed: sum.closed + row.closed,
+      wins: sum.wins + row.wins,
+      openCost: sum.openCost + row.openCost,
+    }),
+    { profit: 0, fees: 0, closed: 0, wins: 0, openCost: 0 },
+  )
+  const models = [...(weather.data ?? []), ...(macro.data ?? [])] as ModelRow[]
+  const lastSeen = heartbeat.data?.[0]?.created_at ?? null
+  const workerRunning = lastSeen !== null && now - new Date(lastSeen).getTime() < WORKER_STALE_MS
 
   return (
     <>
-      <section className="pageHeader">
-        <div>
-          <h1 className="pageTitle">Overview</h1>
-          <p className="pageKicker">Worker health, trading volume, and recent decisions.</p>
+      <header>
+        <h1>Kalshi Bot</h1>
+        <span className={workerRunning ? 'worker workerOn' : 'worker'}>
+          {workerRunning
+            ? 'Running'
+            : lastSeen
+              ? `Offline, last seen ${formatAge(lastSeen)}`
+              : 'Not started yet'}
+        </span>
+      </header>
+
+      <section className="card" aria-labelledby="performance">
+        <h2 id="performance">Performance</h2>
+        <div className="headline">
+          <div>
+            <div className={`hero ${profitClass(totals.profit)}`}>{formatProfit(totals.profit)}</div>
+            <p>Paper profit after fees, from closed trades</p>
+          </div>
+          <dl>
+            <div>
+              <dt>Closed trades</dt>
+              <dd>{totals.closed}</dd>
+            </div>
+            <div>
+              <dt>Win rate</dt>
+              <dd>{totals.closed ? formatPercent(totals.wins / totals.closed) : '–'}</dd>
+            </div>
+            <div>
+              <dt>Fees paid</dt>
+              <dd>{formatCurrency(totals.fees)}</dd>
+            </div>
+            <div>
+              <dt>In open trades</dt>
+              <dd>{formatCurrency(totals.openCost)}</dd>
+            </div>
+          </dl>
         </div>
-        {workerIsStale ? (
-          <span className="badge badgeYellow">Worker may be offline</span>
+        {ledger.data.length >= MAX_LEDGER_ROWS && (
+          <p className="notice">
+            Only the oldest {MAX_LEDGER_ROWS.toLocaleString('en-US')} ledger entries are counted, so
+            recent trades are missing from these numbers.
+          </p>
+        )}
+        {points.length === 0 ? (
+          <p className="empty">No trades have closed yet. The profit chart starts with the first one.</p>
         ) : (
-          <span className="badge badgeGreen">Worker active</span>
+          <ProfitChart now={now} points={points} />
+        )}
+
+        {strategies.length > 0 && (
+          <div className="tableWrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Strategy</th>
+                  <th className="number">Profit</th>
+                  <th className="number">Closed trades</th>
+                  <th className="number">Win rate</th>
+                  <th className="number">In open trades</th>
+                </tr>
+              </thead>
+              <tbody>
+                {strategies.map((row) => (
+                  <tr key={row.id}>
+                    <td>
+                      {formatName(row.config?.name)}{' '}
+                      {row.config && <span className="muted">v{row.config.version}</span>}
+                    </td>
+                    <td className={`number ${profitClass(row.profit)}`}>{formatProfit(row.profit)}</td>
+                    <td className="number">{row.closed}</td>
+                    <td className="number">
+                      {row.closed ? formatPercent(row.wins / row.closed) : '–'}
+                    </td>
+                    <td className="number">{formatCurrency(row.openCost)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
 
-      <section className="grid summaryGrid">
-        <div className="card">
-          <div className="cardLabel">Orders Today</div>
-          <div className="cardValue">{ordersToday.count ?? 0}</div>
-        </div>
-        <div className="card">
-          <div className="cardLabel">Fills Today</div>
-          <div className="cardValue">{fills.length}</div>
-          <div className="cardMeta">{formatCurrency(grossExposure)} gross exposure</div>
-        </div>
-        <div className="card">
-          <div className="cardLabel">Fees Today</div>
-          <div className="cardValue">{formatCurrency(feesPaid)}</div>
-        </div>
-        <div className="card">
-          <div className="cardLabel">Worker Heartbeat</div>
-          <div className="cardValue">{formatAge(latestActivity)}</div>
-          <div className="cardMeta">{formatDateTime(latestActivity)}</div>
-        </div>
+      <section className="card" aria-labelledby="models">
+        <h2 id="models">Prediction models</h2>
+        {models.length === 0 ? (
+          <p className="empty">No model has been trained yet.</p>
+        ) : (
+          <div className="tableWrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th className="number">Test accuracy</th>
+                  <th className="number">Log loss (lower is better)</th>
+                  <th className="number">Training examples</th>
+                  <th>Last trained</th>
+                </tr>
+              </thead>
+              <tbody>
+                {models.map((model) => {
+                  const metrics = model.train_metrics_json
+                  return (
+                    <tr key={model.name}>
+                      <td>
+                        {MODEL_LABELS[model.name] ?? formatName(model.name)}
+                        {metrics?.synthetic_placeholder !== false && (
+                          <small className="loss">Trained on made-up data</small>
+                        )}
+                      </td>
+                      <td className="number">
+                        {metrics?.accuracy === undefined ? '–' : formatPercent(metrics.accuracy)}
+                      </td>
+                      <td className="number">{metrics?.log_loss?.toFixed(3) ?? '–'}</td>
+                      <td className="number">
+                        {metrics?.training_rows?.toLocaleString('en-US') ?? '–'}
+                      </td>
+                      <td className="nowrap">
+                        <LocalTime value={model.trained_at} />
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
-      <section className="cockpitGrid">
-        <div className="chartPanel">
-          <div className="pageHeader">
-            <div>
-              <h2 className="pageTitle">Execution Curve</h2>
-              <p className="pageKicker">Recent order activity by submission sequence.</p>
-            </div>
-            <span className="badge badgeGray">last {recent.length || 15}</span>
-          </div>
-          <div className="equityBars" aria-label="Recent order activity chart">
-            {activityBars.map((height, index) => (
-              <div
-                aria-hidden="true"
-                className="equityBar"
-                key={`${height}-${index}`}
-                style={{ height: `${height}%` }}
-              />
-            ))}
-          </div>
-        </div>
-
-        <div className="metricsPanel">
-          <div className="cardLabel">Strategy Metrics</div>
-          <div className="metricLine">
-            <span className="muted">Allowed Orders</span>
-            <span className="mono green">{allowedOrders}</span>
-          </div>
-          <div className="metricLine">
-            <span className="muted">Blocked Orders</span>
-            <span className="mono red">{blockedOrders}</span>
-          </div>
-          <div className="metricLine">
-            <span className="muted">Filled Orders</span>
-            <span className="mono blue">{filledOrders}</span>
-          </div>
-          <div className="metricLine">
-            <span className="muted">Net After Fees</span>
-            <span className="mono">{formatCurrency(grossExposure - feesPaid)}</span>
-          </div>
-          <div className="metricLine">
-            <span className="muted">Worker Activity</span>
-            <span className={workerIsStale ? 'mono yellow' : 'mono green'}>
-              {workerIsStale ? 'stale' : 'live'}
-            </span>
-          </div>
-        </div>
-      </section>
-
-      <section>
-        <div className="pageHeader">
-          <div>
-            <h2 className="pageTitle">Recent Activity</h2>
-            <p className="pageKicker">Last 15 orders with fill outcomes.</p>
-          </div>
-        </div>
-        <div className="activityList">
-          {recent.map((order) => {
-            const fillsForOrder = order.fills ?? []
-            const filledQty = fillsForOrder.reduce((total, fill) => total + Number(fill.fill_qty ?? 0), 0)
-            const fillText =
-              fillsForOrder.length > 0
-                ? `${filledQty} filled via ${fillsForOrder[0]?.fill_type ?? 'fill'}`
-                : 'no fill'
-            return (
-              <div className="activityItem" key={order.id}>
-                <div>
-                  <div className="blue">{order.ticker ?? '-'}</div>
-                  <div className="muted">
-                    {order.intent ?? '-'} / {order.side ?? '-'} / {formatDateTime(order.created_at)}
-                  </div>
-                </div>
-                <div>
-                  <div>{formatNumber(order.qty)} @ {formatNumber(order.price)}</div>
-                  <div className="muted">status {order.status ?? '-'}</div>
-                </div>
-                <div>
-                  <StatusBadge value={order.risk_decision} />
-                  <div className="cardMeta">{fillText}</div>
-                </div>
-              </div>
-            )
-          })}
-        </div>
+      <section className="card" aria-labelledby="orders">
+        <h2 id="orders">Orders</h2>
+        <OrdersTable
+          blocked={((blocked.data ?? []) as unknown as OrderRow[]).map(toOrderView)}
+          placed={((placed.data ?? []) as unknown as OrderRow[]).map(toOrderView)}
+        />
       </section>
     </>
   )
