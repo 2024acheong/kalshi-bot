@@ -8,7 +8,7 @@ from collections import defaultdict
 import httpx
 
 from weather_nowcast.metar import Report, parse_report
-from weather_nowcast.strategy import Quote
+from weather_nowcast.strategy import MARKETS_PER_EVENT, Quote, Range
 
 METAR_URL = "https://aviationweather.gov/api/data/metar"
 KALSHI_URL = "https://api.elections.kalshi.com/trade-api/v2"
@@ -23,6 +23,7 @@ Asks = list[tuple[float, float]]
 class Feeds:
     def __init__(self, client: httpx.Client) -> None:
         self._client = client
+        self._ranges: dict[str, list[Range]] = {}
 
     def reports(self, stations: tuple[str, ...]) -> dict[str, list[Report]]:
         rows = self._get(
@@ -33,8 +34,15 @@ class Feeds:
             found[row["icaoId"]][row["obsTime"]] = parse_report(row["obsTime"], row["rawOb"])
         return {station: [r for _, r in sorted(found[station].items())] for station in stations}
 
-    def markets(self, event_ticker: str) -> list[dict]:
-        return self._get(f"{KALSHI_URL}/markets", {"event_ticker": event_ticker})["markets"]
+    def ranges(self, event_ticker: str) -> list[Range]:
+        """The event's markets. They never change once listed, so each event is read once."""
+        if event_ticker not in self._ranges:
+            markets = self._get(f"{KALSHI_URL}/markets", {"event_ticker": event_ticker})["markets"]
+            ranges = [Range.from_market(market) for market in markets]
+            if len(ranges) != MARKETS_PER_EVENT:
+                return ranges
+            self._ranges[event_ticker] = ranges
+        return self._ranges[event_ticker]
 
     def markets_by_ticker(self, tickers: list[str]) -> list[dict]:
         return self._get(

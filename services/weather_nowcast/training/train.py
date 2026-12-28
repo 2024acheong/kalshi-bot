@@ -1,5 +1,5 @@
 """
-Trains the models, checks them on years they have not seen, and saves them.
+Trains the models, checks them on months they have not seen, and saves them.
 
     python training/train.py data             # check only
     python training/train.py data --save 3    # also save the models as version 3
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import re
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -33,7 +34,8 @@ from weather_nowcast.strategy import Quote, Range
 MODEL_FOLDER = Path(__file__).parents[1] / "weather_nowcast" / "trained"
 FIRST_DAY = date(2023, 1, 2)
 MIN_HOURLY_REPORTS_PER_DAY = 20
-TARGET_SECONDS = 3600
+TARGET_SECONDS = 3 * 3600
+MONTHS_BEFORE_FIRST_TEST = 6
 FILL_DELAYS_MINUTES = (0, 1, 5)
 
 HIGH_ROUNDS = 300
@@ -62,7 +64,9 @@ MOVE_PARAMS = {
     "num_threads": 1,
     "verbose": -1,
 }
-NOT_FEATURES = ["day", "now", "settled_high", "price_move", "chances", "event"]
+NOT_FEATURES = ["city", "day", "now", "settled_high", "price_move", "chances", "event"]
+# These mean something different in each city, so the shared model cannot use them.
+NOT_MOVE_FEATURES = re.compile(r"reported_high|wd|n\d+_.*")
 
 
 def load_reports(folder: Path, station: str) -> list[Report]:
@@ -150,7 +154,8 @@ def add_chances(rows: pd.DataFrame, booster: lgb.Booster) -> pd.DataFrame:
 
 def fit_move(rows: pd.DataFrame) -> lgb.Booster:
     rows = rows[rows.price_move.notna()]
-    inputs = feature_columns(rows).drop(columns="reported_high").astype(float)
+    inputs = feature_columns(rows)
+    inputs = inputs[[c for c in inputs if not NOT_MOVE_FEATURES.fullmatch(c)]].astype(float)
     return lgb.train(MOVE_PARAMS, lgb.Dataset(inputs, rows.price_move), MOVE_ROUNDS)
 
 
@@ -235,7 +240,13 @@ def simulate(rows: pd.DataFrame, moves: np.ndarray) -> pd.DataFrame:
                 continue
             traded.add(trade.ticker)
             won = event.won[trade.ticker] == (trade.side == "yes")
-            result = {"day": row.day, "ticker": trade.ticker, "side": trade.side}
+            result = {
+                "day": row.day,
+                "now": row.now,
+                "ticker": trade.ticker,
+                "side": trade.side,
+                "price": trade.price,
+            }
             for delay in FILL_DELAYS_MINUTES:
                 quote = event.quotes_at(row.now + delay * 60)[trade.ticker]
                 price = quote.yes_ask if trade.side == "yes" else 1 - quote.yes_bid
@@ -246,33 +257,33 @@ def simulate(rows: pd.DataFrame, moves: np.ndarray) -> pd.DataFrame:
     return pd.DataFrame(trades)
 
 
-def unseen_rows(rows: pd.DataFrame, events: dict[date, Event]) -> dict[int, pd.DataFrame]:
-    """Market rows per year, with chances from a model trained only on earlier years."""
-    result = {}
+def unseen_rows(rows: pd.DataFrame, events: dict[date, Event]) -> pd.DataFrame:
+    """Rows with a market, with chances from a model trained only on earlier years."""
+    result = []
     years = rows.day.map(lambda day: day.year)
     for year in sorted({day.year for day in events}):
         booster = fit_high(rows[years < year])
-        result[year] = add_market(add_chances(rows[years == year], booster), events)
-    return result
+        tested = rows[(years == year) & rows.day.isin(events.keys())]
+        result.append(add_market(add_chances(tested, booster), events))
+    return pd.concat(result)
 
 
-def train_city(city: City, folder: Path) -> tuple[str, pd.DataFrame, dict[str, str], date]:
+def prepare_city(city: City, folder: Path) -> tuple[pd.DataFrame, str, date]:
     rows = build_rows(folder, city)
-    events = load_events(folder, city)
-    by_year = unseen_rows(rows, events)
+    unseen = unseen_rows(rows, load_events(folder, city)).assign(city=city.code)
+    return unseen, fit_high(rows).model_to_string(), rows.day.max()
 
+
+def test_by_month(rows: pd.DataFrame) -> pd.DataFrame:
+    """Simulated trades in each month, from a model trained only on earlier months."""
+    month = rows.day.map(lambda day: (day.year, day.month))
     trades = []
-    for year, unseen in by_year.items():
-        others = pd.concat([other for y, other in by_year.items() if y != year])
-        booster = fit_move(others)
-        moves = booster.predict(unseen[booster.feature_name()].astype(float))
-        trades.append(simulate(unseen, moves).assign(city=city.code, year=year))
-
-    models = {
-        "high": fit_high(rows).model_to_string(),
-        "move": fit_move(pd.concat(by_year.values())).model_to_string(),
-    }
-    return city.code, pd.concat(trades), models, rows.day.max()
+    for tested in sorted(month.unique())[MONTHS_BEFORE_FIRST_TEST:]:
+        booster = fit_move(rows[month < tested])
+        for city, group in rows[month == tested].groupby("city"):
+            moves = booster.predict(group[booster.feature_name()].astype(float))
+            trades.append(simulate(group, moves).assign(city=city, year=tested[0]))
+    return pd.concat(trades)
 
 
 def report(trades: pd.DataFrame) -> None:
@@ -296,14 +307,13 @@ def mean_range(days: pd.Series, profit: pd.Series) -> tuple[float, float, float]
     return 100 * profit.mean(), *np.percentile(means, [2.5, 97.5])
 
 
-def save(version: int, models: dict[str, dict[str, str]], trained_to: date) -> None:
-    for city, boosters in models.items():
-        for name, text in boosters.items():
-            path = MODEL_FOLDER / f"{city}_{name}.txt.gz"
-            path.write_bytes(gzip.compress(text.encode(), mtime=0))
+def save(version: int, models: dict[str, str], trained_to: date) -> None:
+    for name, text in models.items():
+        path = MODEL_FOLDER / f"{name}.txt.gz"
+        path.write_bytes(gzip.compress(text.encode(), mtime=0))
     info = {
         "version": version,
-        "cities": sorted(models),
+        "cities": [city.code for city in CITIES],
         "trained_to": trained_to.isoformat(),
         "saved_at": datetime.now(timezone.utc).date().isoformat(),
     }
@@ -318,13 +328,17 @@ def main() -> None:
     args = parser.parse_args()
 
     with ProcessPoolExecutor() as pool:
-        results = list(pool.map(partial(train_city, folder=args.folder), CITIES))
-    trades = pd.concat([trades for _, trades, _, _ in results])
+        results = list(pool.map(partial(prepare_city, folder=args.folder), CITIES))
+    rows = pd.concat([unseen for unseen, _, _ in results], ignore_index=True)
+    trades = test_by_month(rows)
     report(trades)
     if args.trades:
         trades.to_csv(args.trades, index=False)
     if args.save is not None:
-        models = {city: boosters for city, _, boosters, _ in results}
+        models = {
+            f"high_{city.code}": text for city, (_, text, _) in zip(CITIES, results, strict=True)
+        }
+        models["move"] = fit_move(rows).model_to_string()
         save(args.save, models, max(last for *_, last in results))
 
 

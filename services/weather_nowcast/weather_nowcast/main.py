@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -23,10 +24,11 @@ from weather_nowcast.features import DECISION_MINUTES, build_features, is_decisi
 from weather_nowcast.feeds import Feeds
 from weather_nowcast.ledger import PaperLedger
 from weather_nowcast.model import NowcastModel
-from weather_nowcast.strategy import ORDER_CONTRACTS, Quote, Range, Trade
+from weather_nowcast.strategy import ORDER_CONTRACTS, Quote, Trade
 
 FILL_DELAY_SECONDS = 60
 SETTLEMENT_BATCH_SIZE = 50
+DECISION_WORKERS = 4
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +60,7 @@ class Decision:
 def decide(feeds: Feeds, model: NowcastModel, city: City, now: float) -> Decision | None:
     day = city.day_at(now)
     event_ticker = city.event_ticker(day)
-    ranges = [Range.from_market(market) for market in feeds.markets(event_ticker)]
+    ranges = feeds.ranges(event_ticker)
     if len(ranges) != strategy.MARKETS_PER_EVENT:
         logger.warning("%s has %d markets, skipping it", event_ticker, len(ranges))
         return None
@@ -80,7 +82,7 @@ def decide(feeds: Feeds, model: NowcastModel, city: City, now: float) -> Decisio
     market_mean = strategy.mean_high(ranges, market)
     chances = strategy.range_probabilities(ranges, model.high_probabilities(city.code, features))
     model_mean = strategy.mean_high(ranges, chances)
-    move = model.price_move(city.code, features, model_mean=model_mean, market_mean=market_mean)
+    move = model.price_move(features, model_mean=model_mean, market_mean=market_mean)
     probabilities = strategy.shift_probabilities(ranges, market, move)
     return Decision(
         city=city.code,
@@ -144,16 +146,24 @@ def next_decision_time(now: float) -> float:
 
 
 def run_once(feeds: Feeds, model: NowcastModel, ledger: PaperLedger, now: float) -> None:
-    decisions = []
-    for city in CITIES:
-        if not is_decision_time(now, city.day_start(city.day_at(now))):
-            continue
+    open_cities = [
+        city for city in CITIES if is_decision_time(now, city.day_start(city.day_at(now)))
+    ]
+
+    def try_to_decide(city: City) -> Decision | None:
         try:
-            if decision := decide(feeds, model, city, now):
-                decisions.append(decision)
-                ledger.record_decision(decision.details())
+            return decide(feeds, model, city, now)
         except Exception:
             logger.exception("Decision failed for %s", city.code)
+            return None
+
+    with ThreadPoolExecutor(DECISION_WORKERS) as pool:
+        decisions = [d for d in pool.map(try_to_decide, open_cities) if d]
+    for decision in decisions:
+        try:
+            ledger.record_decision(decision.details())
+        except Exception:
+            logger.exception("Could not save the decision for %s", decision.city)
 
     if decisions:
         time.sleep(max(now + FILL_DELAY_SECONDS - time.time(), 0))

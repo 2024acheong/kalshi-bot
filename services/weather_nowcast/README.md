@@ -1,6 +1,6 @@
 # Weather nowcast
 
-Trades Kalshi's daily high temperature markets for Los Angeles, Chicago and Miami, on paper only.
+Trades Kalshi's daily high temperature markets for 19 US cities, on paper only.
 It has no Kalshi login and no code that can send an order.
 
 ## How it decides
@@ -9,7 +9,7 @@ Five times an hour, from 10:30 to 15:50 local standard time, for each city:
 
 1. Read the airport reports (METAR) from the city's station and its neighbors.
 2. Estimate the chance of each possible high for the day.
-3. Predict how far Kalshi's average expected high will move in the next hour.
+3. Predict how far Kalshi's average expected high will move in the next three hours.
 4. Shift Kalshi's own probabilities by that much. Buy a range if it is then worth at least
    2 cents more than its price and fee.
 5. Fill the paper order one minute later, from the real order book, for up to 10 contracts.
@@ -32,13 +32,27 @@ A dry run says "no decision" before about 6:00 local standard time, when there a
 
 ```
 pip install -e "services/weather_nowcast[training]"
-python training/download.py data --quotes-from 2025-01-02 --quotes-to 2026-12-22
-python training/train.py data --save 2
+python training/download.py data --quotes-from 2025-01-02 --quotes-to 2026-12-22 --every 3
+python training/train.py data --save 3
 ```
 
 `train.py` prints the profit on past days before it saves anything. Use a new version number each
 time: every version gets its own paper account, so results are never mixed.
 
-On 2025 and 2026 this rule made 2.7 cents per contract after fees when filled one minute late
-(95% range 1.0 to 4.5, 2,511 trades) and 1.3 cents when filled five minutes late (-0.5 to 3.1).
-The rule was chosen after looking at those years, so expect less from live trading.
+## Expected profit
+
+Version 2, bought one minute after the decision, each month tested with a model trained only on
+earlier months:
+
+| Cities | Days | Trades | Cents per contract after fees | 95% range |
+| --- | --- | --- | --- | --- |
+| 16 new cities | every third day of 2026 | 3,351 | +6.3 | +4.7 to +7.9 |
+| LA, Chicago, Miami | July 2025 to December 2026 | 2,607 | +4.4 | +2.7 to +6.2 |
+
+The rule was written down before anyone looked at the new cities' prices. The three original cities
+were used to design it, so their number is less reliable. In October and November 2026 the new
+cities made about nothing. Markets are thin: a median of 73 contracts traded in the ten minutes
+after a decision.
+
+Version 2 was trained on all of LA, Chicago and Miami, and on the days of the other cities where
+`date.toordinal() % 3 == 0`. The other days of 2026 are still unseen, so keep them for a final check.

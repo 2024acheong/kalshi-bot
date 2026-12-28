@@ -14,7 +14,7 @@ import io
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -152,18 +152,15 @@ def minute_quotes(client: httpx.Client, market: dict, day_start: float) -> list[
     return quotes
 
 
-def download_quotes(client: httpx.Client, city: City, first: date, last: date, out: Path) -> None:
+def download_quotes(client: httpx.Client, city: City, days: list[date], out: Path) -> None:
     done = set()
     if out.exists():
         done = {json.loads(line)["ticker"] for line in out.open()}
-    days = {
-        city.event_ticker(first + timedelta(days=n)): first + timedelta(days=n)
-        for n in range((last - first).days + 1)
-    }
+    day_of_event = {city.event_ticker(day): day for day in days}
     todo = [
         market
         for market in settled_markets(client, city.series).values()
-        if market["event_ticker"] in days
+        if market["event_ticker"] in day_of_event
         and market["ticker"] not in done
         and market.get("strike_type")
         and market["result"] in ("yes", "no")
@@ -171,7 +168,7 @@ def download_quotes(client: httpx.Client, city: City, first: date, last: date, o
     print(f"{city.code}: {len(todo)} markets to download")
 
     def fetch(market: dict) -> dict:
-        day = days[market["event_ticker"]]
+        day = day_of_event[market["event_ticker"]]
         return {
             "ticker": market["ticker"],
             "day": day.isoformat(),
@@ -192,7 +189,15 @@ def main() -> None:
     parser.add_argument("folder", type=Path)
     parser.add_argument("--quotes-from", type=date.fromisoformat, required=True)
     parser.add_argument("--quotes-to", type=date.fromisoformat, required=True)
+    parser.add_argument(
+        "--every", type=int, default=1, metavar="N", help="only every Nth day, to save time"
+    )
     args = parser.parse_args()
+    days = [
+        date.fromordinal(number)
+        for number in range(args.quotes_from.toordinal(), args.quotes_to.toordinal() + 1)
+        if number % args.every == 0
+    ]
     args.folder.mkdir(parents=True, exist_ok=True)
 
     with httpx.Client(timeout=120) as client:
@@ -204,7 +209,7 @@ def main() -> None:
                     download_reports(client, station, ids[station], year, out)
             download_settled_highs(client, city, args.folder / f"highs_{city.code}.json")
             quotes = args.folder / f"quotes_{city.code}.jsonl"
-            download_quotes(client, city, args.quotes_from, args.quotes_to, quotes)
+            download_quotes(client, city, days, quotes)
 
 
 if __name__ == "__main__":

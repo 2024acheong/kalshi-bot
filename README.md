@@ -21,7 +21,7 @@ A monorepo for researching, paper-trading, and operating automated Kalshi predic
 | Worker | `services/worker` | Live ingestion, strategy orchestration, risk checks, and paper execution |
 | Research | `services/research` | Replay, backtesting, experiments, and metrics |
 | Models | `services/models` | Macro/weather feature pipelines, training, outcomes, and artifact registry |
-| Weather nowcast | `services/weather_nowcast` | Paper trader for same-day high temperature markets |
+| Weather nowcast | `services/weather_nowcast` | Paper trader for same-day high temperature markets in 19 cities |
 | Core | `packages/core` | Shared schemas, feature computation, strategies, risk engine, and execution adapters |
 | Contracts | `packages/contracts` | Shared TypeScript contracts for app/API boundaries |
 | Infra | `infra/migrations` | Supabase/Postgres schema and performance indexes |
