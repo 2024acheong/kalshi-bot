@@ -9,7 +9,7 @@ A monorepo for researching, paper-trading, and operating automated Kalshi predic
 - Applies shared risk gates for edge, liquidity, concentration, correlation, drawdown, and kill-switch state.
 - Simulates paper execution, including marketable orders, resting limit orders, partial fills, fees, cash reservation, and paper account ledger entries.
 - Stores market data, signals, orders, fills, positions, strategy runs, model artifacts, and system events in Postgres.
-- Provides a web console for markets, strategies, models, orders, fills, and performance.
+- Provides a one-page web dashboard for model performance and orders.
 - Includes research/backtest tooling and scheduled macro/weather model jobs.
 
 ## Architecture
@@ -49,14 +49,13 @@ Strategy behavior is configured through `strategy_configs.params_json`; risk par
 
 ## Dashboard
 
-The Next.js web console includes pages for:
+The Next.js web app is a single page with:
 
-- `/markets`: latest market catalog and quote state
-- `/strategies`: enabled strategy configs and controls
-- `/models`: model/artifact visibility
-- `/orders`: order decisions, status, and metadata
-- `/fills`: simulated/live fill history
-- `/performance`: paper PnL, fees, fill rate, buying power, drawdown, and strategy curves
+- **Performance**: paper profit after fees from closed trades, in total, over time, and by strategy. Money in open trades is shown separately.
+- **Prediction models**: test accuracy and log loss of the latest weather and macro models.
+- **Orders**: the latest 100 placed orders, and the latest 100 that risk checks blocked.
+
+Theme colors are the variables at the top of `apps/web/app/globals.css`.
 
 ## Local Development
 
