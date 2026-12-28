@@ -77,5 +77,4 @@ jobs:
           SUPABASE_URL: https://example.supabase.co
           NEXT_PUBLIC_SUPABASE_URL: https://example.supabase.co
           SUPABASE_SECRET_KEY: ci-build-placeholder
-          NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: ci-build-placeholder
         run: pnpm --dir apps/web build
