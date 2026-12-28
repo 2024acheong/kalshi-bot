@@ -4,14 +4,16 @@ pythonpath = [
   "packages/core",
   "apps/api",
   "services/worker",
-  "services/research"
+  "services/research",
+  "services/weather_nowcast"
 ]
 testpaths = [
   "packages/core/tests",
   "apps/api/tests",
   "services/worker/tests",
   "services/research/tests",
-  "services/models/tests"
+  "services/models/tests",
+  "services/weather_nowcast/tests"
 ]
 addopts = ["--import-mode=importlib"]
 

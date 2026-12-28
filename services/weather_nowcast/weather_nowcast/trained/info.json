@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "cities": [
+    "LAX",
+    "MDW",
+    "MIA"
+  ],
+  "trained_to": "2026-12-22",
+  "saved_at": "2026-12-28"
+}

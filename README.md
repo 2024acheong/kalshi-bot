@@ -21,6 +21,7 @@ A monorepo for researching, paper-trading, and operating automated Kalshi predic
 | Worker | `services/worker` | Live ingestion, strategy orchestration, risk checks, and paper execution |
 | Research | `services/research` | Replay, backtesting, experiments, and metrics |
 | Models | `services/models` | Macro/weather feature pipelines, training, outcomes, and artifact registry |
+| Weather nowcast | `services/weather_nowcast` | Paper trader for same-day high temperature markets |
 | Core | `packages/core` | Shared schemas, feature computation, strategies, risk engine, and execution adapters |
 | Contracts | `packages/contracts` | Shared TypeScript contracts for app/API boundaries |
 | Infra | `infra/migrations` | Supabase/Postgres schema and performance indexes |
@@ -113,6 +114,7 @@ Deployment is split across Vercel and Railway:
 - Vercel serves `apps/web`.
 - Railway runs the FastAPI control plane.
 - Railway runs the always-on worker.
+- Railway runs the weather nowcast paper trader (`services/weather_nowcast`).
 - Railway cron jobs run macro/weather ingestion, outcomes, and training.
 
 See `docs/deployment.md` for service config files, schedules, required variables, and CI/CD notes.
