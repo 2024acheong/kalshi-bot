@@ -66,7 +66,8 @@ def download_reports(
         print(f"No archive for {station} in {year}")
         return
     response.raise_for_status()
-    lines = response.text.splitlines()
+    # Not splitlines(), which also splits at control characters inside a few remarks.
+    lines = response.text.rstrip("\n").split("\n")
     header = lines[0].split("|")
     column = {name: index for index, name in enumerate(header)}
     kept = {}
