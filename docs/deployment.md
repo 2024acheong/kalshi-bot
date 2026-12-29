@@ -24,24 +24,26 @@ The web project includes `apps/web/vercel.json` with the Next.js framework, inst
 
 ## Railway Services
 
-Create one Railway service per config file:
+Create one Railway service per row. Under the service's Settings, enter the custom build command, the custom start command and, for cron jobs, the schedule:
 
-| Service | Config file | Start command | Schedule |
+| Service | Start command | Install packages | Schedule |
 | --- | --- | --- | --- |
-| API | `railway/api.toml` | `uvicorn api.main:app --host 0.0.0.0 --port $PORT` | always on |
-| Worker | `railway/worker.toml` | `python -m worker.main` | always on |
-| Weather Nowcast | `railway/weather-nowcast.toml` | `python -m weather_nowcast.main` | always on |
-| Macro Daily | `railway/macro-daily.toml` | `python scripts/jobs/macro_daily.py` | `30 12 * * 1-5` |
-| Weather Forecasts | `railway/weather-forecasts.toml` | `python scripts/jobs/weather_forecasts.py` | `15 */6 * * *` |
-| Weather Daily | `railway/weather-daily.toml` | `python scripts/jobs/weather_daily.py` | `45 10 * * *` |
+| API | `uvicorn api.main:app --host 0.0.0.0 --port $PORT` | `-e packages/core -e apps/api` | always on |
+| Worker | `python -m worker.main` | `-e packages/core -e services/worker -e services/models` | always on |
+| Weather Nowcast | `python -m weather_nowcast.main` | `-e packages/core -e services/worker -e services/weather_nowcast` | always on |
+| Macro Daily | `python scripts/jobs/macro_daily.py` | `-e packages/core -e services/models -e services/worker` | `30 12 * * 1-5` |
+| Weather Forecasts | `python scripts/jobs/weather_forecasts.py` | `-e packages/core -e services/models` | `15 */6 * * *` |
+| Weather Daily | `python scripts/jobs/weather_daily.py` | `-e packages/core -e services/models` | `45 10 * * *` |
+
+The build command is `python -m pip install` followed by the packages in the table. The API also needs the healthcheck path `/health`. Set the restart policy to "On Failure".
 
 Railway cron schedules are UTC. Cron services should finish and exit; the worker is the only long-running market stream. Weather Nowcast also runs all day, but only trades on paper and needs just `SUPABASE_URL` and `SUPABASE_SECRET_KEY`.
 
 On a new database, Weather Daily logs `No weather model trained today` until Weather Forecasts has stored forecasts for days whose markets have since settled, usually two to three days.
 
-For each Railway service, point config-as-code at the matching file path, for example `/railway/worker.toml`. In a monorepo, Railway's root directory and config-file path are separate settings.
+Railway [stops reading](https://docs.railway.com/config-as-code/reference) `railway.toml` files on January 1, 2027, and services created recently already ignore them. The files in `railway/` only matter to older services until then. Before that date, check that each older service has the settings above saved in the dashboard.
 
-The root `nixpacks.toml` forces Railway's Nixpacks builder to include Python even though the monorepo also has Node workspace files.
+Railway builds with Railpack, which reads `railpack.json` in the repository root. It adds the `libgomp1` system package, because LightGBM cannot be imported without it. Older services may still build with Nixpacks, where the root `nixpacks.toml` makes sure Python is included.
 
 ## Database
 
