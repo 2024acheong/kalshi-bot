@@ -5,6 +5,7 @@ This project deploys as separate services:
 - Vercel: `apps/web`
 - Railway: FastAPI control plane
 - Railway: always-on worker
+- Railway: always-on weather nowcast paper trader
 - Railway cron: macro daily job
 - Railway cron: weather forecast job
 - Railway cron: weather daily outcome/train job
@@ -29,11 +30,12 @@ Create one Railway service per config file:
 | --- | --- | --- | --- |
 | API | `railway/api.toml` | `uvicorn api.main:app --host 0.0.0.0 --port $PORT` | always on |
 | Worker | `railway/worker.toml` | `python -m worker.main` | always on |
+| Weather Nowcast | `railway/weather-nowcast.toml` | `python -m weather_nowcast.main` | always on |
 | Macro Daily | `railway/macro-daily.toml` | `python scripts/jobs/macro_daily.py` | `30 12 * * 1-5` |
 | Weather Forecasts | `railway/weather-forecasts.toml` | `python scripts/jobs/weather_forecasts.py` | `15 */6 * * *` |
 | Weather Daily | `railway/weather-daily.toml` | `python scripts/jobs/weather_daily.py` | `45 10 * * *` |
 
-Railway cron schedules are UTC. Cron services should finish and exit; the worker is the only long-running market stream.
+Railway cron schedules are UTC. Cron services should finish and exit; the worker is the only long-running market stream. Weather Nowcast also runs all day, but only trades on paper and needs just `SUPABASE_URL` and `SUPABASE_SECRET_KEY`.
 
 On a new database, Weather Daily logs `No weather model trained today` until Weather Forecasts has stored forecasts for days whose markets have since settled, usually two to three days.
 
