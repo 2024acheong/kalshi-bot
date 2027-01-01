@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "environmentId": "73bdc08d-1e3e-4e22-afc2-de2ab805f03c",
+  "environmentName": "production",
+  "createdAt": "2027-01-01T13:46:31.268868+00:00",
+  "services": [
+    {
+      "serviceId": "ac35bb56-1520-4353-aebc-63199704cd5e",
+      "serviceName": "api",
+      "railwayConfigFile": "/railway/api.toml"
+    },
+    {
+      "serviceId": "984bb9cd-33f0-4b12-9e57-79c7ddf9ad68",
+      "serviceName": "macro-daily",
+      "railwayConfigFile": "/railway/macro-daily.toml"
+    },
+    {
+      "serviceId": "2cb82aef-3cf9-44c5-ae33-c71b96b48f81",
+      "serviceName": "weather-daily",
+      "railwayConfigFile": "/railway/weather-daily.toml"
+    },
+    {
+      "serviceId": "86355e19-02d3-4b9d-906f-11f819dc44d7",
+      "serviceName": "weather-forecasts",
+      "railwayConfigFile": "/railway/weather-forecasts.toml"
+    },
+    {
+      "serviceId": "8963c659-8e05-4c7f-afe0-8a34bfa30e3c",
+      "serviceName": "worker",
+      "railwayConfigFile": "/railway/worker.toml"
+    }
+  ]
+}
