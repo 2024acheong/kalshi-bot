@@ -10,6 +10,7 @@ export default defineRailway(() => {
     source: kalshiBot,
     build: { buildCommand: "python -m pip install -U pip && python -m pip install -e packages/core -e services/models", buildEnvironment: "V3", builder: "NIXPACKS", watchPatterns: ["scripts/jobs/**", "services/models/**", "packages/core/**", "pyproject.toml"] },
     start: "python scripts/jobs/weather_daily.py",
+    deploy: { cronSchedule: "45 10 * * *", restartPolicyMaxRetries: 1 },
     replicas: { "sfo": 1 },
     env: { FRED_API_KEY: preserve(), KALSHI_LIVE_ENABLED: preserve(), KALSHI_PRIVATE_KEY: preserve(), KALSHI_USE_DEMO: preserve(), LOG_LEVEL: preserve(), REDIS_URL: preserve(), SUPABASE_SECRET_KEY: preserve(), SUPABASE_URL: preserve() },
   });
@@ -17,6 +18,7 @@ export default defineRailway(() => {
     source: kalshiBot,
     build: { buildCommand: "python -m pip install -U pip && python -m pip install -e packages/core -e services/models", buildEnvironment: "V3", builder: "NIXPACKS", watchPatterns: ["scripts/jobs/**", "services/models/**", "packages/core/**", "pyproject.toml"] },
     start: "python scripts/jobs/weather_forecasts.py",
+    deploy: { cronSchedule: "15 */6 * * *", restartPolicyMaxRetries: 1 },
     replicas: { "sfo": 1 },
     env: { FRED_API_KEY: preserve(), KALSHI_LIVE_ENABLED: preserve(), KALSHI_PRIVATE_KEY_ID: preserve(), KALSHI_USE_DEMO: preserve(), LOG_LEVEL: preserve(), REDIS_URL: preserve(), SUPABASE_SECRET_KEY: preserve(), SUPABASE_URL: preserve() },
   });
@@ -31,6 +33,7 @@ export default defineRailway(() => {
     source: kalshiBot,
     build: { buildCommand: "python -m pip install -U pip && python -m pip install -e packages/core -e services/models -e services/worker", buildEnvironment: "V3", builder: "NIXPACKS", watchPatterns: ["scripts/jobs/**", "services/models/**", "services/worker/**", "packages/core/**", "pyproject.toml"] },
     start: "python scripts/jobs/macro_daily.py",
+    deploy: { cronSchedule: "30 12 * * 1-5", restartPolicyMaxRetries: 1 },
     replicas: { "sfo": 1 },
     env: { FRED_API_KEY: preserve(), KALSHI_API_KEY_ID: preserve(), KALSHI_LIVE_ENABLED: preserve(), KALSHI_PRIVATE_KEY: preserve(), KALSHI_USE_DEMO: preserve(), REDIS_URL: preserve(), SUPABASE_SECRET_KEY: preserve(), SUPABASE_URL: preserve() },
   });
@@ -45,6 +48,7 @@ export default defineRailway(() => {
     source: kalshiBot,
     build: { buildCommand: "python -m pip install -U pip && python -m pip install -e packages/core -e apps/api", buildEnvironment: "V3", builder: "NIXPACKS", watchPatterns: ["apps/api/**", "packages/core/**", "pyproject.toml"] },
     start: "uvicorn api.main:app --host 0.0.0.0 --port $PORT",
+    deploy: { restartPolicyMaxRetries: 3 },
     healthcheck: "/health",
     healthcheckTimeout: 30,
     replicas: { "sfo": 1 },
